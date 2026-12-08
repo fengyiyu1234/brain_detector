@@ -312,8 +312,10 @@ def process_single_tile(i, pATHTEST, config):
     try:
         PREFETCH_DEPTH = 8  # 预取深度：降低以减少内存峰值压力
         prefetch_futures = {}
+        # 每 GPU 多个 tile 进程时，按进程数分摊读图线程，避免整个作业的线程数成倍增长
+        io_threads = max(4, 16 // config.get('detection_workers_per_gpu', 1))
 
-        with ThreadPoolExecutor(max_workers=16) as downloader_pool:
+        with ThreadPoolExecutor(max_workers=io_threads) as downloader_pool:
 
             pbar.set_description(f"[{dir_name[:10]}] 正在填装初始流水线...")
 

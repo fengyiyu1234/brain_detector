@@ -2491,3 +2491,70 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 
 - 1952945 在 11-17 被取消时停在 Stage 2 检测。重新提交 `sbatch --gres=gpu:l40s:2 inference_DT47.slurm` → 1986479（BME gpu_partners / p_bme_gpu，2 张 L40S，16 CPU / 240G，24h），从检测 checkpoint 续跑。
 - 用户要求改成 4 张卡：运行中的作业不能改 GPU 数，于是 `scancel 1986479`（已跑 33 分钟，检测中），按脚本默认设置（4×L40S）重新提交 `sbatch inference_DT47.slurm` → 1987144，从检测 checkpoint 续跑。
+
+## 2026-11-20 H10T4 提交检测
+
+- 原始数据 `EGFR/H10T4` 4 个通道各 28 个 tile、19964 个文件，11-19 23:59 采集完。`sbatch inference_H10T4.slurm`（BME gpu_partners，4×L40S，config `config/EGFR/6/config_EGFR_H10T4.json`）→ 2009219，因 QOSGrpGRES 排队（28T1 2004199 在跑）。
+- 顺手建了 `config/EGFR/6/config_EGFR_H10T7.json` 和 `scripts/egfr/inference_H10T7.slurm`（由 H10T4 替换名字得到），没有提交：H10T7 16:42 时还在采集（只有 1–2 个 tile）。
+
+## 2026-11-23 ET10 Sox9/Olig2 共表达报告（只读分析）
+
+- 用户对 `X:\Fengyi\ET10_Sox9_Olig2_analysis` 旧分析（只算了 3 个子体积）不满意，重做：`report_v2/et10_coexpression_report.py` → `ET10_Sox9_Olig2_coexpression.pdf` + 计数 CSV。
+- MADM（coloc_result，不分 neuron/glia）：646,548 个，Sox9+Olig2+ 123,375（19.1%），Sox9 only 17.7%，Olig2 only 5.0%，都没有 58.2%。
+- 全部 Sox9（7,354,164）/Olig2（4,289,515）3D 核：中心 ≤6 px 且 z 范围重叠、1:1 贪心配对 → 共表达 2,569,194（占 Sox9 34.9%，占 Olig2 59.9%）。把 Olig2 整体移 40 px 仍有 293,297 对（随机水平），扣掉后约 2.28M。配对中位偏移 dx/dy/dz≈0。
+- 原图示例用 `CoordinateContext` + `TileImages`（全局 → 帧坐标 → 原始 tile，含 Stage 2.5 偏移），随机抽样，部分 MADM 共表达判定在原图上存疑。
+- 环境：这台机器 brain_detector 环境的 numpy 矩阵乘法（matplotlib 画 patch 也会）默认会崩（0xc06d007f，MKL），设 `MKL_THREADING_LAYER=sequential` 解决。
+- 同日更新例子页：按 MADM 类（GFP+、RFP+、GFP+/RFP+、无 MADM）各一页，每页 Sox9+ / Olig2+ / 共表达 / 双阴（无 MADM 页不含双阴）各 2 个，挑高分 + 原图核对（阳性 ≥2× 周围、框内最亮、亮度 ≥ 典型细胞 60%（Sox9/Olig2）/ 35%（MADM））。彩色显示：GFP 绿、RFP 红、Sox9 品红、Olig2 青；阳性通道按本细胞拉伸。挑好的例子缓存在 `<cache>/examples_v1.pkl`，删掉才会重挑。
+
+## 2026-12-04 YOLO 2D 检测 + 过滤说明报告和独立脚本（给同门）
+
+- 输出在 `Y:\emre\lsm_data\yolo_inference_pipeline`（不在仓库里）：
+  - `yolo_inference_pipeline.py`：基于 `Batch_04/sample4_7_YOLO_outputs_4/inference/run_inference_eval.py`，单张 2D 图上跑完整的 Stage 2 → 2.25（bbox → 长宽比 → 面积百分位 → 亮度/score → 包含 NMS → patch 碎片）→ 2.6 双曝光融合 → 2.75 再过滤；`--preset tsc|egfr`（只差 patch_fragment 开/关）或 `--config <brain_detector config>`；逐步框数、逐步 P/R/F1、被删框及原因、逐步示意图。
+  - 与管线函数（`filter_detection_df`、`patch_fragments.patch_cut/fragment_keep`、`fuse_dual_intensity_2d`）在 3 帧 × 2 曝光 + 融合上结果完全相同。唯一差别：面积百分位按单张图算（管线按整个 tile 所有层）。
+  - `report/YOLO_detection_report.html`（英文，图片内嵌；12-04 下午由 md 改为只留 html）：流程、最新 TSC/EGFR 参数表、两个例子（462800_318000_322780 密集、428800_306700_314940 稀疏）、sample4 cohort 20 帧逐步效果。
+- sample4 cohort（conf 0.15 + 全部过滤）any-cell F1：power3 0.692、power15 0.637、融合 0.651（旧 conf 0.1、只做 ③⑧⑨：0.667 / 0.610）。
+- 顺带发现：2048 图每个方向的 crop 起点是 0…1920，共 6×6 = 36 个，最后一行/列只有 128 px 宽（管线同样如此）。
+- 各 config 的 patch_fragment_iomin：TSC10/8/11/12q/12t/18、FF11、FF19、FW7、FW8、FW11、EGFR ET10 = 0.5；其余（FF6/8/9、FW2/6、所有其他 EGFR）没开。
+
+### 2026-12-05 YOLO 报告加 FP 分析（5.1 节）
+
+- 新脚本 `Y:\emre\lsm_data\yolo_inference_pipeline\fp_analysis.py`：把 IoU 0.5 下的 FP 按与 GT 的重叠分成 box mismatch / slight overlap / no GT nearby，出图和复查页（`results_sample4_cohort/fp_analysis/`，`review/` 294 个框 R001–R294 + `review_list.csv`）。
+- power3 506 个 FP：box mismatch 212（42%），slight overlap 63，no GT nearby 231（46%）。GT glia 框和 neuron 一样大（中位 44 vs 43 px，只框胞体），预测 glia 中位 67 px，mismatch 中预测/GT 约 1.58×。匹配 IoU 0.3 时 any-cell F1 0.69→0.81。
+- 抽样看 no GT nearby：很多像未标注的带突起 glia 和暗的 neuron 胞体，也有饱和团块和空背景的真误检。GT 可能不完整，需要标注同事复查；提高 conf 或 mean 百分位过滤都不能分开。
+- 报告 HTML 重新生成（约 4 MB，9 张嵌图）。
+- 同日补充：FP 分组 "box mismatch" 改名为 "same cell, different box"（类别不参与；IoU 0.3–0.5，glia 框约 1.6×，居中时 IoU≈0.39）。示例图改成 160 px 成对图（原图 | 框），复查页 20 个/页共 15 页。报告另建了一份可直接编辑的 Claude 文档（https://claude.ai/artifact/Ggciy4c77e4nBrT6yBGMwz），HTML 版未同步这次改动。
+
+## 2026-12-07 HPC 资源利用率提醒：每 GPU 多个 tile 进程 + GPU/CPU 作业拆分；EGFR 目录重组
+
+### 起因
+- HPC Support 邮件（Hazel）：几周内多个作业申请的 CPU/内存/GPU 明显多于实际使用，要求提交新作业前调整资源申请（申请过大排队更久，也占着别人的资源）。
+- 代码分析，GPU 利用率低的两个原因：
+  1. **检测完后 GPU 空占**：原来的 `inference_<样本>.slurm` 一个作业跑完整条管线（4×L40S，24h）。Stage 2 检测之后的 2.2/2.5/对齐 QC/2.6/2.9/拼接图/Stage 3/4/sample QC 全是 CPU，4 张卡一直空到作业结束。这很可能是被提醒的主要原因。
+  2. **检测时单进程 GPU 也很空**：每个 tile 一个进程，按切片串行处理：从 `/rsstu` 读图 → CPU 归一化/补边 → YOLO 每批 4 个 512 patch → CPU NMS；StarDist 的 NMS 和 regionprops 也在 CPU 上；每个 tile 还要约 25 s 加载模型。
+- 还没实测 GPU 利用率和 MaxRSS（用 `nvidia-smi dmon -s u`、`seff` 测，用来决定每卡进程数和 `--mem`）。
+
+### 代码
+- `scripts/run_inference.py`：
+  - 新增 `detection_slots(num_gpus, workers_per_gpu)`，返回每个并发检测进程的 GPU id，按卡交错排列（2 卡 × 2 → `[0,1,0,1]`），没有 GPU 时返回 `[None]`。`run_detection_pool` 不用改：同一个 gpu_id 出现几次，那张卡就同时跑几个 tile 进程。
+  - 顶层 config 键 `detection_workers_per_gpu`（默认 1），命令行 `--workers-per-gpu` 可以覆盖，在开始处理前做校验。这个键没有放进 `detection_params`，因为 `raw_detection_settings` 会比较 `detection_params`，放进去会让已有 raw 检测被判为参数改变。
+  - 新增 `--require-detection-done`：还有 tile 没检测完时直接报错，不会在 CPU 上跑 YOLO/StarDist。CPU 作业用这个参数。
+  - **注意**：Stage 4 共定位对整个 `run_inference.py` 做哈希，所以这次修改后，已完成的样本下次续跑时会重跑一次共定位（一次性）。
+- `src/core/worker.py`：每个 tile 进程的读图线程从固定 16 改为 `max(4, 16 // detection_workers_per_gpu)`。worker.py 不在任何 checkpoint 哈希列表里。
+- 新测试 `tests/test_detection_slots.py`（4 项）；`test_checkpoint_code_lists`、`test_automatic_resume`（9 项，含真实调用 `run_inference.py` 的端到端用例）都通过。
+
+### EGFR 目录重组（`X:\Fengyi\EGFR` = `/rsstu/users/t/tekaeser/Chlamydia/Fengyi/EGFR`）
+- 用户把样本按组移到了 `EMX/`、`GSX/`、`NKX/`（目前是空的）、`WT/` 下。已检测样本的 config 路径（通道目录和 `pATHRESULT`）已经改成新位置，所有路径都确认存在：
+  - `6/config_EGFR_28T1.json` → `EMX/FF_28T1`，`28RH` → `EMX/FW_28RH`，`H10T4` → `GSX/FF_H10T4`，`H10T7` → `GSX/FW_H10T7`
+  - `4/config_EGFR_ERH.json` → `WT/WT_ERH`（包括 `power3_exp50`/`power15_exp50`），`4/config_EGFR_ET1.json` → `WT/WT_ET1`
+  - config 文件名和 `output_name` 没改，拼接图文件名仍然是 `28T1_...` 这种格式。仓库里没有其他地方写死旧路径。
+- **注意**：这 6 个样本都已经跑完（有 5_2d_global/6_3d_global/7_colocalization），结果目录里的 `runtime_config.json` 和约 200 个 manifest 还记着旧的绝对路径。`pATHXML` 由 488nm 目录推出来，路径变了，所以用新 config 续跑 `run_inference.py` 会被 `validate_cached_geometry` 拦下（"Stitching geometry/reference changed"）；contrast/fusion 等以路径为键的 manifest 也会失效并重算。结果数据没有改。以后如果要对这些样本重跑 Stage 2.5 以后的阶段，需要先处理这个问题（例如批量替换结果目录里 json 的旧路径前缀，或者让几何检查能识别目录重命名）。只读的查看/QC 工具按新 config 找图，不受影响。
+
+### 新样本（未检测）：config + GPU/CPU 分开的 slurm
+- `config/EGFR/7/config_EGFR_{28T4,74T1,74T7}.json`：从 `config_EGFR_28T1.json` 复制（单曝光 640nm，4 通道，pre_align，参数相同）；`pATHRESULT` 固定为 `detection_results_20261207`（GPU 段和 CPU 段可能不在同一天运行，所以不能用 `{date}`）；`detection_workers_per_gpu: 2`。
+  - `EMX/FF_28T4`：4 通道各 32 个 tile，每个 tile 626 层，12-06 采集完。
+  - `GSX/FF_74T1`：4 通道各 32 个 tile，每个 tile 744 层，12-04 采集完。
+  - `GSX/FW_74T7`：**还在采集**（12-07，每通道 4–5 个 tile），采完再提交。
+- `scripts/egfr/inference_<样本>_gpu.slurm`：BME gpu_partners / p_bme_gpu，**2×L40S**，16 核 / 240G / 24h，`--stop-after-step detection`，`WORKERS_PER_GPU=n` 可以覆盖每卡进程数。并发仍是 4 个 tile，和原来 4 卡 × 1 一样，只是 GPU 申请减半。CUDA 的 libnvrtc/libdevice 链接放在 `~/.cache/brain_detector_cuda_shim`（`ln -sfn`，可以重复执行，不用清理）。
+- `scripts/egfr/inference_<样本>_cpu.slurm`：compute / lsmsmart_cpu / normal，8 核 / 120G / 48h，`--require-detection-done`。OOM 时用 `--mem=160G` 重新提交，会从 checkpoint 续跑。
+- `scripts/egfr/submit_split.sh <样本>`：先提交 GPU 段，再以 `--dependency=afterok` 提交 CPU 段。检测失败时 CPU 段会挂着 DependencyNeverSatisfied，需要 scancel。
+- 都还没有提交。建议第一次跑 28T4 时用 `seff`/`nvidia-smi dmon` 记下 GPU 利用率和 MaxRSS，再决定每卡进程数是 2 还是 3、240G 能不能降。

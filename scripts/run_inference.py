@@ -455,8 +455,21 @@ def stage4_input_signature(derived, routing, config, geometry_source=None):
     }
 
 
+def detection_slots(num_gpus, workers_per_gpu):
+    """GPU id for each concurrent detection process, interleaved so the first
+    processes start on different GPUs. Without a GPU there is one CPU slot."""
+    if isinstance(workers_per_gpu, bool) or not isinstance(workers_per_gpu, int) or workers_per_gpu < 1:
+        raise ValueError(f"detection_workers_per_gpu must be an integer >= 1, got {workers_per_gpu!r}")
+    if num_gpus < 1:
+        return [None]
+    return [gpu for _ in range(workers_per_gpu) for gpu in range(num_gpus)]
+
+
 def run_detection_pool(tasks, gpu_ids, config):
-    """Run tile detection with one slot per GPU and a fresh process for each tile.
+    """Run tile detection with one slot per entry of gpu_ids and a fresh process for each tile.
+
+    gpu_ids may repeat a GPU (detection_workers_per_gpu > 1): one tile process mostly waits on
+    image reads and CPU pre/post-processing, so several can share a GPU.
 
     Persistent TF/StarDist workers can leak memory during long runs and be killed by OOM.
     Python 3.10 ProcessPoolExecutor lacks max_tasks_per_child; mp.Pool restarts failed
@@ -517,9 +530,17 @@ if __name__ == '__main__':
     qc_switch = parser.add_mutually_exclusive_group()
     qc_switch.add_argument('--alignment-qc', dest='alignment_qc', action='store_true')
     qc_switch.add_argument('--no-alignment-qc', dest='alignment_qc', action='store_false')
+    parser.add_argument('--workers-per-gpu', type=int,
+                        help='Detection tile processes per GPU (overrides config detection_workers_per_gpu; default 1)')
+    parser.add_argument('--require-detection-done', action='store_true',
+                        help='Fail instead of running Stage 2 detection when raw CSVs are missing (CPU-only jobs)')
     parser.set_defaults(alignment_qc=None)
     args = parser.parse_args()
     config = expand_result_date(load_config(args.config))
+    if args.workers_per_gpu is not None:
+        config['detection_workers_per_gpu'] = args.workers_per_gpu
+    config.setdefault('detection_workers_per_gpu', 1)
+    detection_slots(1, config['detection_workers_per_gpu'])  # validate before any work
     if args.stop_after_step is not None:
         config['stop_after_step'] = None if args.stop_after_step.lower() == 'none' else args.stop_after_step
     if args.alignment_qc is not None:
@@ -646,15 +667,18 @@ if __name__ == '__main__':
         if not all_done:
             tasks_to_run.append((i, path, config))
 
+    if tasks_to_run and args.require_detection_done:
+        raise RuntimeError(
+            f"{len(tasks_to_run)} tile(s) still need Stage 2 detection "
+            f"(first: {os.path.basename(tasks_to_run[0][1])}); run the GPU detection job first.")
     if tasks_to_run:
         for ch in detect_routing_config:
             if not os.path.isdir(paths.get(ch['dir_key'], '')):
                 raise FileNotFoundError(f"Missing images needed to complete detections: {ch['id']}")
         num_gpus = torch.cuda.device_count()
-        num_processes = max(1, num_gpus)
-        logging.info(f"阶段 2: 发现 {len(tasks_to_run)} 个缺失结果，启动 {num_processes} 个进程 ({num_gpus} GPU)...")
-        # Without a GPU, init_worker falls back to config['device'].
-        gpu_ids = list(range(num_gpus)) if num_gpus > 0 else [None]
+        gpu_ids = detection_slots(num_gpus, config['detection_workers_per_gpu'])
+        logging.info(f"阶段 2: 发现 {len(tasks_to_run)} 个缺失结果，启动 {len(gpu_ids)} 个进程 "
+                     f"({num_gpus} GPU × {config['detection_workers_per_gpu']} 进程/GPU)...")
         run_detection_pool(tasks_to_run, gpu_ids, config)
     else:
         logging.info("✔️ Checkpoint 1 达成: 所有 Tile 检测完成。")
