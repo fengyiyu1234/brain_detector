@@ -262,7 +262,7 @@ def main():
     parser.add_argument('configs', nargs='*', help='pipeline configs (default: config/**/config_*.json)')
     parser.add_argument('--survey', required=True, help='snr_survey output with features.csv caches')
     parser.add_argument('--out', required=True)
-    parser.add_argument('--reference', default='config/EGFR/3/config_EGFR_ET10.json')
+    parser.add_argument('--reference', default='config/EGFR/1/config_EGFR_ET10.json')
     parser.add_argument('--workers', type=int, default=8)
     args = parser.parse_args()
     configs = args.configs or sorted(glob.glob('config/**/config_*.json', recursive=True))

@@ -360,7 +360,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('configs', nargs='*', help='pipeline configs (default: config/**/config_*.json)')
     parser.add_argument('--out', required=True)
-    parser.add_argument('--reference', default='config/EGFR/3/config_EGFR_ET10.json')
+    parser.add_argument('--reference', default='config/EGFR/1/config_EGFR_ET10.json')
     parser.add_argument('--ref-threshold', action='append', default=[], metavar='CH=V',
                         help='reference SNR threshold per channel (default Olig2=4 Sox9=5)')
     parser.add_argument('--tiles', type=int, default=4)

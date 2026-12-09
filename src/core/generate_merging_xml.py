@@ -6,7 +6,7 @@ Each channel XML is written beside its original image tiles.
 
 Example:
   python src/core/generate_merging_xml.py \
-    --config config/EGFR/2/config_EGFR_t70.json \
+    --config config/EGFR/1/config_EGFR_t70.json \
     --positions /path/to/tile_positions.csv
 
 """

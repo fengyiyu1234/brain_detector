@@ -1,6 +1,6 @@
 """Run the sample QC checks on an existing result directory, without the pipeline.
 
-    python -m src.qc.sample_qc --config config/EGFR/2/config_EGFR_t10.json [--only A,B,C,D,E,T,F] [--force]
+    python -m src.qc.sample_qc --config config/EGFR/1/config_EGFR_t10.json [--only A,B,C,D,E,T,F] [--force]
 
 Checks: A unaligned tiles, B seam consistency, C SNR filter, D distribution, E integrity
 (src/utils/pipeline_qc.py; slow on large samples), T images of the worst dedup seams,

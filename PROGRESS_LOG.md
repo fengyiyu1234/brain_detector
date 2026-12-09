@@ -2558,3 +2558,16 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 - `scripts/egfr/inference_<样本>_cpu.slurm`：compute / lsmsmart_cpu / normal，8 核 / 120G / 48h，`--require-detection-done`。OOM 时用 `--mem=160G` 重新提交，会从 checkpoint 续跑。
 - `scripts/egfr/submit_split.sh <样本>`：先提交 GPU 段，再以 `--dependency=afterok` 提交 CPU 段。检测失败时 CPU 段会挂着 DependencyNeverSatisfied，需要 scancel。
 - 都还没有提交。建议第一次跑 28T4 时用 `seff`/`nvidia-smi dmon` 记下 GPU 利用率和 MaxRSS，再决定每卡进程数是 2 还是 3、240G 能不能降。
+
+## 2026-12-09 EGFR config 按基因型重排
+
+- `config/EGFR/` 改为按 `X:\Fengyi\EGFR` 的基因型分组，文件名用新样本名：
+  - `EMX/config_EGFR_{FF_28T1,FF_28T4,FW_28RH}.json`
+  - `GSX/config_EGFR_{FF_74T1,FF_H10T4,FW_74T7,FW_H10T7}.json`（`GSX/FF_74T10` 还没有 config）
+  - `WT/config_EGFR_{WT_ERH,WT_ET1}.json`
+  - 不在 `X:\Fengyi\EGFR` 里的样本放在 `1/`：batch4_sample4/5、t4、t10、t70、ET10、ETail、DT47。旧的 `2/`–`7/` 目录已删除。
+- config 内容没改（通道路径之前已经指向新位置；`output_name`、`pATHRESULT` 不变）。只有 `FW_74T7` 改成只拼 RFP，`detection_workers_per_gpu: 3`。
+- 引用改到新路径的文件：`scripts/egfr/*.slurm`、`scripts/inference_cpu.slurm`、`scripts/align_t70.sh`、`scripts/{qc,realign,stitch,stitch_soma}_samples.txt`、`scripts/stitch_t4_olig2.txt`，以及 `src` 里的 docstring 示例和 `snr_survey`/`snr_slice_compare` 的 `--reference` 默认值。
+- `stitch_raw_tiles` 跳过已完成拼接时会比较 manifest 里的 `source_config`，所以 `X:\Fengyi\stitched_imgs` 里 11 个 EGFR 的 `.json`（含 `soma/`）的 `source_config` 也改成了新路径，否则续跑会报 FileExistsError。
+- 注意：`snr_survey` 等工具用 config 文件名当样本名，新输出里样本名会变成 `EGFR_FF_28T1` 这种。已经提交但还没开始的作业仍然用旧 config 路径，会找不到文件，需要重新提交。
+- 同日补充：`scripts/egfr/` 里这 9 个样本的 slurm 也改用新样本名：`inference_{FF_28T1,FW_28RH,FF_H10T4,FW_H10T7,WT_ERH,WT_ET1}.slurm`、`inference_{FF_28T4,FF_74T1,FW_74T7}_{gpu,cpu}.slurm`，文件里的用法注释也一起改了。`submit_split.sh` 的参数随之变成新名字（例如 `bash submit_split.sh FW_74T7`）。`#SBATCH --job-name` 和日志文件名没改（仍然是 `EGFR_74T7_det` 这种）。

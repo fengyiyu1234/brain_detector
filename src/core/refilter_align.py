@@ -1,7 +1,7 @@
 """CPU-only raw refiltering and channel alignment; stops before global stitching.
 
 Example:
-  python -m src.core.refilter_align --config config/EGFR/2/config_EGFR_t70.json \
+  python -m src.core.refilter_align --config config/EGFR/1/config_EGFR_t70.json \
       --local-root Y:/Fengyi/EGFR_brain/T70 --workers 4
 
 Raw CSVs are read in place. Unselected channels require compatible prefiltered
