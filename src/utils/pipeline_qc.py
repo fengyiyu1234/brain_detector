@@ -326,7 +326,7 @@ class PipelineQC:
         if self.options.get("verify_input_files", False):
             changed = 0
             for image in manifest.get("images", []):
-                if image.get("status") != "processed":
+                if image.get("status") not in ("processed", "blank"):
                     continue
                 source = mapped_path(image["path"], self.maps)
                 if not source.is_file():

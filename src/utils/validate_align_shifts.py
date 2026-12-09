@@ -348,7 +348,9 @@ def load_slice_support(tile, cid, params):
         images = manifest.get("images", [])
         if not images:
             raise ValueError(f"{cid}: empty input manifest")
-        support = {i + 1 for i, row in enumerate(images) if row.get("status") == "processed"}
+        # 'blank' = all-zero padding slice; the worker skipped inference (same result: 0 detections), still a detected slice
+        support = {i + 1 for i, row in enumerate(images)
+                   if row.get("status") in ("processed", "blank")}
         if not support:
             raise ValueError(f"{cid}: no processed slices in manifest")
         return support, {"source": str(path), "count": len(images),

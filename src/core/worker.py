@@ -362,6 +362,14 @@ def process_single_tile(i, pATHTEST, config):
                     if img_raw is None:
                         image_status[ch_id][name_no_ext] = 'unreadable'
                         continue
+                    # The microscope pads tiles to equal depth with all-zero slices (~128 KB compressed
+                    # TIFF; real slices are ~8 MB). Neither model detects anything on them (YOLO skips
+                    # patches with max < 10; StarDist returned 0 on every blank slice), so skipping
+                    # inference gives the same output. Checked by content, not file size, so a real
+                    # image is never skipped.
+                    if not img_raw.any():
+                        image_status[ch_id][name_no_ext] = 'blank'
+                        continue
                     image_status[ch_id][name_no_ext] = 'processed'
 
                     # --- GPU 推理图像预处理 ---
@@ -548,7 +556,10 @@ def process_single_tile(i, pATHTEST, config):
     # =========================================================
     # 步骤 6: 彻底移除局部统计，仅做内存清理与退出
     # =========================================================
-    print(f"✅ Tile {dir_name}{progress} 单通道 2D 特征提取完成，已移交至全局 CSV。")
+    n_blank = {ch_id: sum(s == 'blank' for s in st.values())
+               for ch_id, st in image_status.items()}
+    blank_note = (f" (skipped all-zero padding slices: {n_blank})" if any(n_blank.values()) else "")
+    print(f"✅ Tile {dir_name}{progress} 2D detection finished for all channels; results written.{blank_note}")
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()

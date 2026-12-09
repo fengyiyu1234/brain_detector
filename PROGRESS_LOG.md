@@ -2571,3 +2571,27 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 - `stitch_raw_tiles` 跳过已完成拼接时会比较 manifest 里的 `source_config`，所以 `X:\Fengyi\stitched_imgs` 里 11 个 EGFR 的 `.json`（含 `soma/`）的 `source_config` 也改成了新路径，否则续跑会报 FileExistsError。
 - 注意：`snr_survey` 等工具用 config 文件名当样本名，新输出里样本名会变成 `EGFR_FF_28T1` 这种。已经提交但还没开始的作业仍然用旧 config 路径，会找不到文件，需要重新提交。
 - 同日补充：`scripts/egfr/` 里这 9 个样本的 slurm 也改用新样本名：`inference_{FF_28T1,FW_28RH,FF_H10T4,FW_H10T7,WT_ERH,WT_ET1}.slurm`、`inference_{FF_28T4,FF_74T1,FW_74T7}_{gpu,cpu}.slurm`，文件里的用法注释也一起改了。`submit_split.sh` 的参数随之变成新名字（例如 `bash submit_split.sh FW_74T7`）。`#SBATCH --job-name` 和日志文件名没改（仍然是 `EGFR_74T7_det` 这种）。
+
+## 2026-12-09 检测跳过全 0 补齐图；74T7 提交（2×L40S，每卡 3 进程）
+
+### 做了什么
+- 74T7 提交：`bash scripts/egfr/submit_split.sh FW_74T7` → 检测 2503153（gpu27，2×L40S，`detection_workers_per_gpu=3`，6 个 tile 进程），
+  后处理 2503154（compute，afterok）。GPU 监测：作业内 `srun --overlap nvidia-smi ... -l 30` → `scripts/logs/gpu_monitor_EGFR_74T7_2503153.csv`。
+- 实测（前 1 小时）：每卡 GPU 平均 11–14%（峰值 ~50%），显存 ~5.5 GB/卡；CPU 平均 ~6 核/16；MaxRSS 1 小时涨到 143 GB（申请 240G，需继续观察）。
+  GPU 和 CPU 都没吃满，瓶颈可能是从 `/rsstu` 读图（未直接测）。
+- 发现显微镜为使各 tile 层数一致用全 0 图补齐：~128 KB PackBits 压缩 TIFF（2048×2048 uint16 全 0），实拍图 ~8 MB 未压缩。
+  74T7 有 34% 的图（8115/23808）是补齐图；全空 tile 也要约 35 min（StarDist 逐张推理全 0 图）。
+- `src/core/worker.py`：读图后 `not img_raw.any()` 即标记 `status='blank'` 并跳过推理。按内容判断，不按文件大小，实拍图不会被跳过。
+  结果等价：YOLO 本来就跳过 max<10 的 patch；StarDist 在两个全空 tile（744 层 × 2 个 TF 通道，实际参数）上输出 0 个检测。
+  tile 完成信息改为英文，并附各通道跳过的补齐图数。
+- `_inputs.json` 新状态 `blank`：`provenance.validate_raw_input_manifest`、`validate_align_shifts.load_slice_support`、
+  `pipeline_qc`（verify_input_files）都把 `blank` 视同 `processed`，下游行为不变。这些函数都不在任何 checkpoint 哈希列表里。
+- 验证：替换 YOLO/StarDist 的假 tile（1 张全 0 + 1 张有信号）→ 全 0 层标记为 blank、模型只调用一次、有信号层正常写出；
+  相关单测改动前后失败集合相同（5 个原有失败：Windows 路径/导入问题）。
+- 新 worker.py 在 74T7 作业运行中（11:46）原子替换；每个 tile 是新进程，之后开始的 tile 用新代码。
+
+### 关键决定
+- 用户要求：代码里新写的注释和打印内容一律用英文。
+
+### 下一步
+- 74T7 后续 tile 看跳过补齐图后的耗时和 GPU 利用率；看 MaxRSS 是否逼近 240G。

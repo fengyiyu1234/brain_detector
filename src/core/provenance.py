@@ -298,7 +298,7 @@ def validate_raw_input_manifest(manifest_path, output_path, image_dir=None):
                 raise RuntimeError(f"Raw input image tile differs from current tile: {path}")
             path = os.path.join(image_dir, parts[-1])
         exists = os.path.isfile(path)
-        if image.get("status") == "processed" and not exists:
+        if image.get("status") in ("processed", "blank") and not exists:
             raise RuntimeError(f"Raw input image disappeared: {path}")
         if exists:
             now = file_stamp(path)
