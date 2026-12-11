@@ -59,9 +59,10 @@ from src.core.stitcher import (match_soma_3d_iou, merge_soma_volumes_union, soma
                                annotate_soma_with_tf_containment,
                                _merge_class, suppress_cross_class_overlap,
                                suppress_cross_class_per_channel,
-                               tf_nucleus_groups, tf_nucleus_z_ranges)
+                               tf_nucleus_groups, tf_nucleus_z_ranges, unify_nucleus_matches)
 from src.core.z_linker import stage3_link_params
 from src.core.align_window import WINDOW_FILE, resolve_window_mode, tile_windows
+from src.core import nucleus_align
 from src.core.point_cloud_aligner import (
     align_tile, tile_alignment_done,
     resolve_align_settings, check_align_settings, save_align_settings,
@@ -132,6 +133,13 @@ def run_stage3_channel_pool(routing, n_workers, src_dir, global_2d_dir, channel_
     return results
 
 
+def _tile_aligned(tile_name, det_dir, align_dir, routing, settings):
+    """Completion check of one tile for whichever alignment mode the settings select."""
+    if settings.get('nucleus_first'):
+        return nucleus_align.tile_done(tile_name, det_dir, align_dir, routing, settings)
+    return tile_alignment_done(tile_name, det_dir, align_dir, routing)
+
+
 def run_align_pool(tile_paths, n_workers, det_dir, align_dir, routing, settings, windows=None):
     """
     Stage 2.5 aligns one tile per CPU task and returns missing detection CSV paths.
@@ -142,7 +150,8 @@ def run_align_pool(tile_paths, n_workers, det_dir, align_dir, routing, settings,
     missing = []
     with _single_threaded_children(), ProcessPoolExecutor(
             max_workers=n_workers, mp_context=mp.get_context('spawn')) as pool:
-        futs = {pool.submit(align_tile, p, det_dir, align_dir, routing, settings,
+        fn = nucleus_align.align_tile if settings.get('nucleus_first') else align_tile
+        futs = {pool.submit(fn, p, det_dir, align_dir, routing, settings,
                             (windows or {}).get(os.path.basename(p))): p for p in tile_paths}
         for fut in tqdm(as_completed(futs), total=len(futs), desc="Pre-Align Tiles"):
             try:
@@ -596,7 +605,8 @@ if __name__ == '__main__':
     align_settings = None
     contrast_filter = resolve_snr_filter(config)
     if pipeline_mode == 'pre_align':
-        align_settings = resolve_window_mode(config, resolve_align_settings(config, routing_config))
+        align_settings = nucleus_align.resolve_nucleus_first(
+            config, resolve_window_mode(config, resolve_align_settings(config, routing_config)))
         align_settings['input_stage'] = 'filtered_2d_v1'
         align_settings['filter_params'] = {
             ch['id']: resolve_filter_params(config, ch) for ch in routing_config
@@ -715,9 +725,9 @@ if __name__ == '__main__':
     if pipeline_mode == 'pre_align':
         align_done_flag = os.path.join(derived['pATH_ALIGN_OFFSETS'], "_align_done.flag")
         if (os.path.exists(align_done_flag) and all(
-                tile_alignment_done(os.path.basename(p),
-                                    derived['pATH_DET_PREALIGN_FILTERED'],
-                                    derived['pATH_ALIGN_OFFSETS'], routing_config)
+                _tile_aligned(os.path.basename(p),
+                              derived['pATH_DET_PREALIGN_FILTERED'],
+                              derived['pATH_ALIGN_OFFSETS'], routing_config, align_settings)
                 for p in pATHTILE_all)):
             logging.info("✔️ Checkpoint 2.5 达成: 通道点云对齐已完成，直接读取对齐结果。")
         else:
@@ -730,8 +740,8 @@ if __name__ == '__main__':
 
             # Skip completed tiles; the offsets JSON is written last as a completion marker.
             todo = [p for p in pATHTILE
-                    if not tile_alignment_done(os.path.basename(p), derived['pATH_DET_PREALIGN_FILTERED'],
-                                               derived['pATH_ALIGN_OFFSETS'], routing_cfg_align)]
+                    if not _tile_aligned(os.path.basename(p), derived['pATH_DET_PREALIGN_FILTERED'],
+                                         derived['pATH_ALIGN_OFFSETS'], routing_cfg_align, align_settings)]
             sample_windows = None
             if align_settings.get('sample_z_mode') in ('nonblank_center', 'soma_dense') and todo:
                 sample_windows = compute_sample_windows(
@@ -744,6 +754,12 @@ if __name__ == '__main__':
                                           derived['pATH_ALIGN_OFFSETS'], routing_cfg_align, align_settings,
                                           sample_windows)
 
+            if align_settings.get('nucleus_first') and not missing_csvs:
+                filled = nucleus_align.fill_unmeasured(
+                    [os.path.basename(p) for p in pATHTILE_all], derived['pATH_DET_PREALIGN_FILTERED'],
+                    derived['pATH_ALIGN_OFFSETS'], routing_cfg_align, align_settings)
+                for tile, channels in sorted(filled.items()):
+                    logging.info(f"  [2.5] {tile}: {channels} not measurable, given the sample median shift")
             if missing_csvs:
                 raise RuntimeError(
                     f"❌ [2.5] {len(missing_csvs)} 个检测 CSV 缺失，对齐结果不完整，未写完成标记。"
@@ -1325,6 +1341,10 @@ if __name__ == '__main__':
                     tf_z_ranges=[nucleus_z.get((cid, i)) for i in range(len(tf_vols))],
                 )
                 logging.info(f"✔️ [3B] [{cid}] TF containment 标注完成")
+        if zl_tf.get('nucleus_unit_match', False) and nucleus_iomin is not None and merged_soma_vols:
+            n_moved = unify_nucleus_matches(merged_soma_vols, nucleus_list, tf_kept_by_ch, tf_ch_ids)
+            logging.info(f"[3B] Nucleus-unit matching: {n_moved} TF tracks moved or added so that "
+                         "each Sox9/Olig2 nucleus sits on one soma")
         matched_tf_objects = {
             id(source) for soma in merged_soma_vols
             for channel, source in soma.get('source_tracks', ())

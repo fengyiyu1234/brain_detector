@@ -2690,3 +2690,102 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 - 后处理 2656304 在跑（11:37 开始，compute，c025n01）。
 - 同日按上面建议 1、3 和节点一条更新 GPU 模板：`scripts/egfr/inference_{FF_28T4,FF_74T1,FF_74T10,FW_74T7,WT_66Tail}_gpu.slurm`
   → 1×L40S × 14 进程、16 核、`--mem=120G`、`--exclude=gpu18`，启动时输出 compute_mode。还没用新模板跑过。建议 2（先跑大 tile）没做。
+
+## 2026-12-11 新对齐模式 nucleus_first（核通道优先、位移随深度变化）+ Stage 4 以核为整体匹配；所有样本从 Stage 2.5 重跑
+
+### 起因
+- 统计分析（Registration_ants `stats/tsc_ctx/`）发现 FF8、FW2 的 Sox9–Olig2 局部错位（30–36% 的区域偏移 > 5 px，随深度变化），
+  旧批次 soma–Sox9 也有一半左右区域偏移 > 5 px（TSC11 76%）。FF8 的 Sox9/Olig2 共表达只有 9%（其他样本 21–40%）。
+- 原因：sequential_joint 每个 tile 每个通道只有一个平移，只用 MADM 最密的 100 层、以稀疏的 MADM 细胞为锚（Sox9/Olig2 打分 0.01–0.06）；
+  tile 在通道间有倾斜时，离这 100 层越远偏得越多。
+
+### 做了什么（用户确认：位移允许随深度变化、Stage 4 以核为整体、EGFR 先不动）
+- 新模块 `src/core/nucleus_align.py`（`pre_align_params.nucleus_first: true`，可用 dict 覆盖参数）：
+  1. Sox9 ↔ Olig2 直接对齐（锚 = 拼接参考通道）：按深度分段（60 层、步长 30）做核心位移直方图找峰；
+  2. 合并后的核 → 参考 soma（RFP），120 层分段；3. GFP → 对齐后的 RFP。
+  每步 dz 为整数常数（中点距离 ≤ 1 / 1.5 层的配对，峰值减背景、取高分平台的加权中心），xy 为分段线性（异常段用滑动中位数剔除）。
+  旧批次（只有 Sox9）跳过第 1 步。
+- `offsets.json` 仍有每通道一个 `dx/dy/dz`（tile 中位深度处的值，给只认一个平移的读者），另加 `z_profile`；对齐 CSV 用的是 profile。
+- `stitcher.unify_nucleus_matches`（`z_linker.tf.nucleus_unit_match: true`）：Stage 4 里同一个 Sox9/Olig2 核的两条 track
+  落到同一个 soma（取中心距离比最小的那个；只有一半匹配上时另一半跟过去）。
+- `scripts/run_inference.py`：设置解析加 `resolve_nucleus_first`；Stage 2.5 按模式选 `nucleus_align.align_tile` / `tile_done`；Phase B 后调用 unify。
+- 重跑方式：冻结 tile 位置（`pATHXML` = 参考通道目录下已求解的 xml_merging.xml，`tile_position_params.enabled: false`），
+  这样细胞坐标仍在配准用的坐标系里，配准不用重跑；`direct_stitching` 关闭（位置不变，拼接图已有）。
+  `scripts/tsc/prepare_nucleus_first.py`（默认只检查；`--apply` 备份 config 为 `*.before_nucleus_first.json`、改 config、
+  把 3_2d_aligned … 7_colocalization 和 qc 移到 `old_results_before_nucleus_first/`）。16 个 TSC 样本的 XML 都核对过：
+  sha256 出现在现有 stage3 manifest 里。
+- `scripts/tsc/rerun_nucleus_first_cpu.slurm`：纯 CPU，`--require-detection-done`，作业内资源监测 `scripts/logs/monitor_<样本>_<job>.csv`。
+
+### 验证
+- FF8 三个 tile 离线试算：tile 342900_336700 的 Sox9 x 位移从浅层 +10.5 px 变到深层 −1 px（倾斜）；dz 与旧结果相差 ≤ 1 层。
+- `tests/test_nucleus_align.py`（7 个：合成倾斜还原、apply、unify 三种情况）通过；全部测试修改前后失败项相同
+  （4 个原有：test_saved_pre_gui、test_tile_2d_sources、test_video_export 导入失败，test_path_mapping_boundary）。
+
+### 运行
+- 用户定的顺序：新批次 TSC → 旧批次 TSC → EGFR。FF8 先试：作业 2675854（compute_partners / scavenger，8 核 / 120G）。
+
+### 交接（2026-12-11 15:10）：nucleus_first 重跑的当前状态和接下来的步骤
+
+**当前状态**
+- FF8 试跑：作业 2675854（compute_partners / scavenger，c034n01，8 核 / 120G），15:01 进入 Stage 2.5。
+  日志 `scripts/logs/slurm_nf_TSC_FF8_2675854.out`、结果目录 `inference.log`；资源 `scripts/logs/monitor_TSC_FF8_2675854.csv`
+  （每 30 s：内存、anon、页缓存、CPU 核数、python 进程数、阶段）。scavenger 可能被抢占：被杀就原样重新提交，会从 checkpoint 续跑。
+- FF8 的 config 已改（备份 `config/TSC2/config_TSC_FF8.before_nucleus_first.json`），旧结果在
+  `TSC/FF8/detection_results_20261101/old_results_before_nucleus_first/`。
+- 其余 15 个 TSC 样本**还没动**：`scripts/tsc/prepare_nucleus_first.py` 只做过检查（16 个 XML 都核对通过）。
+- 用户决定：**FF8 跑完、质量检查通过后**才处理其他样本。顺序：新批次 TSC → 旧批次 TSC → EGFR。
+
+**第 1 步：FF8 跑完后，先用现有 transform 重新给细胞归区**（细胞坐标变了，配准不重跑）
+- `Registration_ants/scripts/reassign_cells.py` 12-11 修了一个 bug：原来没传 `cells.offset_px`（主流程第 6 步会传），
+  新批次每个样本都有几 px 偏移。现在已修。
+- 在 PC 上跑最省事（快照 config 是 X:/ 路径）：
+  `python scripts/reassign_cells.py X:/Fengyi/registration_ants/TSC_FF8/DeMBA_P5 X:/Fengyi/registration_ants/TSC_FF8/DeMBA_P5_nucleus_first`
+  （输出新目录，体积和 transforms 用符号链接；Windows 上符号链接可能要管理员权限，不行就在 HPC 用
+  `--config Registration_ants/configs/guided_hpc/...` 的 /rsstu 路径版，FF8 的 HPC 版要先照 FF6 的做法生成）。
+
+**第 2 步：质量检查（和旧结果对比）**
+| 检查 | 怎么做 | 通过标准 |
+|---|---|---|
+| Sox9–Olig2 错位 | Registration_ants `stats/tsc_ctx/channel_offset.py`，config 的 `run_subdir` 指向 `DeMBA_P5_nucleus_first`，只跑 FF8 | 偏移 > 5 px 的块从 36% 降到 ≤ 3% |
+| soma–Sox9 错位 | 同上 | 从 26% 下降 |
+| 共表达率 | `stats/tsc_ctx/extract.py` 的 nuclei 表 | Sox9+ 中共表达从 9% 回到 21–40% |
+| 真信号 vs 随机 | extract 的 chance 表（核平移 26 µm） | 真实与随机的差距变大 |
+| 流程自带对齐 QC | `qc/alignment`、`qc/qc_summary.json` | bad tile 不多于旧结果（旧 FF8：3） |
+| 细胞数 | 7_colocalization 各类 csv 行数 vs 旧结果 | 总数基本不变；分类变化有合理解释 |
+| 原图抽查 | 新旧偏移各出几个 tile 的叠图（深层、浅层各一） | 新的更贴合 |
+| 资源 | monitor CSV、`seff 2675854` | CPU 使用率 ≥ 1/3；按 anon 峰值定 `--mem` |
+注意：`channel_offset.py` / `extract.py` 按行号把 cell_registration 和 centroid csv 对上，
+所以必须先做第 1 步，否则会报 "does not match its centroid csv"。用一个只含 FF8 的临时 config（output_dir 另起一个）。
+
+**第 3 步：通过后批量提交**
+- 新批次 9 个：`python scripts/tsc/prepare_nucleus_first.py --apply config/TSC2/config_TSC_{FF6,FF9,FF11,FF19,FW2,FW6,FW7,FW8,FW11}.json`，
+  然后每个 `sbatch -J <样本> -p compute_partners -q scavenger --export=ALL,SAMPLE=<样本>,CONFIG=<config> scripts/tsc/rerun_nucleus_first_cpu.slurm`
+  （核数 / 内存按 FF8 的监测结果调整）。
+- 旧批次 6 个（config/TSC/ 下），同样流程；它们只有 Sox9，nucleus_first 跳过 Sox9↔Olig2 那一步。
+- EGFR 最后：config 结构不同，`prepare_nucleus_first.py` 要先对一个 EGFR config 试运行检查。
+- 每个样本跑完后都要做第 1 步（重新归区）。PC 端在重跑 FF6、FW6、FW8、FW11 的配准（开两个仿射开关）；
+  这 4 个要等新配准完成后再重新归区。
+
+**第 4 步：统计**
+- Registration_ants `stats/configs/tsc_ctx.yaml` 的 `run_subdir` 改成重新归区后的目录，`output_dir` 用新的日期目录，
+  `sbatch stats/tsc_ctx/extract.slurm`，再 `python -m stats.tsc_ctx.run_stats --config ...`。
+- 主指标是绝对数量和比例并列；FF8、FW2 修好后，原来"去掉错位样本"的敏感性分析应自动不再剔除它们
+  （`misaligned_samples` 按 `channel_offset` 的结果判断）。
+
+**已知小问题**：monitor CSV 的阶段列取的是 `inference.log` 里最后一条匹配，`inference.log` 会累加历史运行，
+开头几行显示的是上次运行的 "Stage 4"，进入新阶段后就对了。
+
+### 2026-12-11（续）FF8 第一次试跑失败，修复后重新提交
+
+- 作业 2675854 在 Stage 2.5 失败（15:03，8 分钟）：边缘 tile 308900_359400 几乎没有组织，所有 dz 的信号都不高于背景，
+  `_best_dz` 加权平均时权重全为 0（ZeroDivisionError）。
+- 修复（`src/core/nucleus_align.py`）：
+  - 信号都 ≤ 0 时取 dz_center，该步标记为测不出。
+  - 新增 `fill_unmeasured`：所有 tile 对齐完后，测不出的通道用全样本已测 tile 代表平移（dx, dy, dz）的中位数作为常数平移，
+    重写对齐 CSV、offsets（`filled_from_sample_median: true`）和 manifest；重复运行不会再改。参考 soma 测不出时，
+    其他 soma 通道一起按测不出处理；无组织 tile 也标为测不出，不参与中位数。`run_inference.py` 在 Stage 2.5 进程池之后调用。
+  - `offsets.json` 每个通道加 `measured`；diagnostics 记下 `slice_names`（补值时用）。
+  - 测试加 1 个端到端用例（一个正常 tile + 一个只有 5 个细胞的 tile，补值后与正常 tile 的平移一致，checkpoint 仍有效），共 8 个通过；
+    checkpoint 列表测试通过。
+- 失败作业写出的 137 个半成品文件移到 `old_results_before_nucleus_first/3_2d_aligned_failed_run_1211_1506`
+  （代码哈希变了，留着会被判为冲突）。重新提交：作业 2678390（compute_partners / scavenger，c042n01）。

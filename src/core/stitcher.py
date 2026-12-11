@@ -1083,6 +1083,63 @@ def annotate_soma_with_tf_containment(soma_vol_list, tf_vol_list, xy_margin=0,
     return soma_vol_list
 
 
+def unify_nucleus_matches(soma_vol_list, nucleus_groups, tf_by_channel, tf_channels):
+    """Match each multi-channel nucleus (tf_nucleus_groups: Sox9/Olig2 tracks of one
+    nucleus) to one soma as a unit.
+
+    annotate_soma_with_tf_containment runs channel by channel, so the Sox9 and Olig2
+    halves of one nucleus can end up on different somas, or only one of them on a
+    soma. Here every member goes to the soma that the best-placed member reached
+    (smallest center-distance ratio); members that reached nothing follow it. A
+    nucleus that no member placed stays unmatched. Soma classes are rebuilt from
+    their TF source tracks. Returns the number of tracks moved or added.
+    """
+    from src.utils.markers import channel_marker
+    tf_channels = set(tf_channels)
+    owner = {}
+    for idx, soma in enumerate(soma_vol_list):
+        ratio = {(e.get('channel'), e.get('track_id')): e.get('center_distance_ratio', float('inf'))
+                 for e in soma.get('match_evidence', ()) if e.get('match_type') == 'tf_containment'}
+        for channel, track in soma.get('source_tracks', ()):
+            if channel in tf_channels:
+                owner[id(track)] = (idx, ratio.get((channel, track.get('track_id', '')), float('inf')))
+    moved, touched = 0, set()
+    for group in nucleus_groups:
+        members = [(channel, tf_by_channel[channel][i]) for channel, i in group]
+        placed = [(owner[id(t)][1], owner[id(t)][0]) for _, t in members if id(t) in owner]
+        if not placed:
+            continue
+        winner = min(placed)[1]
+        for channel, track in members:
+            current = owner.get(id(track))
+            if current and current[0] == winner:
+                continue
+            if current:
+                loser = soma_vol_list[current[0]]
+                loser['source_tracks'] = [(c, t) for c, t in loser['source_tracks'] if t is not track]
+                loser['match_evidence'] = [
+                    e for e in loser.get('match_evidence', ())
+                    if not (e.get('channel') == channel and e.get('track_id') == track.get('track_id', ''))]
+                touched.add(current[0])
+            target = soma_vol_list[winner]
+            target.setdefault('source_tracks', []).append((channel, track))
+            target.setdefault('match_evidence', []).append({
+                'match_type': 'tf_nucleus_unit', 'channel': channel,
+                'track_id': track.get('track_id', ''),
+                'reason': 'moved_with_nucleus' if current else 'added_with_nucleus'})
+            owner[id(track)] = (winner, float('inf'))
+            touched.add(winner)
+            moved += 1
+    tf_marks = {channel_marker(c) for c in tf_channels}
+    for idx in touched:
+        soma = soma_vol_list[idx]
+        base, markers = split_class(soma['class'])
+        keep = {m for m in markers if m not in tf_marks}
+        keep |= {channel_marker(c) for c, _ in soma.get('source_tracks', ()) if c in tf_channels}
+        soma['class'] = f"{base}_" + "_".join(sorted(keep)) if keep else base
+    return moved
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Tile-level detection stitching (unchanged)
 # ──────────────────────────────────────────────────────────────────────────────
