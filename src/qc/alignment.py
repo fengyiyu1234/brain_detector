@@ -214,7 +214,7 @@ def iou_rows(tile, params, cells, shifts, supports, fit, guard, region, points):
     roi = [max(region[0], footprint[0]), min(region[1], footprint[1]),
            max(region[2], footprint[2]), min(region[3], footprint[3]), *region[4:]]
     if int(roi[4]) not in starts or roi[0] >= roi[1] or roi[2] >= roi[3]:
-        raise ValueError(f'{tile}: landmark ROI cannot support held-out IoU scan')
+        raise ValueError(f'{tile}: landmark ROI cannot support the IoU scan')
     args = (1, settings['xy_resolution_um'], settings['z_resolution_um'])
     aligned = {cid: validation._shift_cells(cells[cid], *shifts[cid]) for cid in [fixed, *moving]}
     ref = validation._grid(aligned[fixed], roi, *args)
@@ -268,7 +268,7 @@ def evaluate_tile(tile, params, output, previous=None, saved_region=None, force=
             pass
         else:
             return record
-    cells, offsets, shifts, supports, fit, guard = prepare_tile(tile, params)
+    cells, offsets, shifts, supports, fit, guard, center = prepare_tile(tile, params)
     options = params['options']
     if previous is not None:
         validate_previous(previous, options['path_mappings'])
@@ -280,7 +280,7 @@ def evaluate_tile(tile, params, output, previous=None, saved_region=None, force=
         images = {str(mapped_path(p, options['path_mappings'])): file_stamp(mapped_path(p, options['path_mappings']))
                   for p in previous.get('images', {})}
     else:
-        region = choose_region(tile, params, cells, offsets, shifts, supports, fit, guard, saved_region)
+        region = choose_region(tile, params, cells, offsets, shifts, supports, fit, guard, saved_region, center)
         pairs, counts, images = extract_pairs(tile, params, region, cells, offsets, fit, guard)
     points = scan_points(options, params['settings'])
     rows, iou_region = iou_rows(tile, params, cells, shifts, supports, fit, guard, region, points)
@@ -290,13 +290,14 @@ def evaluate_tile(tile, params, output, previous=None, saved_region=None, force=
     if previous is not None:
         validate_previous(previous, options['path_mappings'])
     record = dict(tile=tile, region=iou_region, landmark_region=region, offsets=offsets, fit_window=fit,
+                  held_out=fit is not None,
                   actual_z_guard_slices=guard, pairs=pairs, counts=counts, images=images,
                   inputs=signature['inputs'], curves=rows)
     save_json(checkpoint, record)
     frame = pd.DataFrame(rows)
     plot_base = output/'tile_plots'/f'{tile}_alignment_sensitivity'
     plot_base.parent.mkdir(parents=True, exist_ok=True)
-    plot_curves(frame, plot_base, f'{params["sample_name"]} | {tile} | saved offsets | held-out Z {region[4:]}',
+    plot_curves(frame, plot_base, f'{params["sample_name"]} | {tile} | saved offsets | {"held-out" if fit is not None else "in-sample"} Z {region[4:]}',
                 params['settings'], options['formats'])
     write_output_manifest(manifest, [checkpoint, *[Path(f'{plot_base}.{fmt}') for fmt in options['formats']]], signature)
     return record
@@ -403,9 +404,18 @@ def run(sample, config_path=None, options=None, tiles=None, force=False, config=
              'RFP/other soma: voxel IoU. TF: bright-region median 3D distance in um.',
              'Pairs remain fixed across shifts. Pair selection uses saved alignment and can favor zero.',
              'Sparse/empty pairs are flagged in summary.csv; a completed computation is not an accuracy PASS.',
+             *in_sample_note(report['completed']),
              '', '[Summary](summary.csv) | [Curves](curves.csv) | [Run details](run_details.json)', '', *flag_lines]
     (output/'qc_report.md').write_text('\n'.join(lines)+'\n', encoding='utf-8')
     return report
+
+
+def in_sample_note(records):
+    count = sum(1 for r in records if r.get('held_out') is False)
+    if not count:
+        return []
+    return [f'{count} tile(s) in-sample: nucleus_first fits the whole depth, so their window was '
+            'also used for fitting (detects gross misalignment, not an independent check).']
 
 
 def main(argv=None):

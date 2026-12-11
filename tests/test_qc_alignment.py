@@ -116,6 +116,26 @@ class AlignmentQCTests(unittest.TestCase):
             only_blank=run_alignment_stage(cfg,str(root),['blank'])
             self.assertEqual((only_blank['status'],only_blank['skipped_no_tissue']),('complete',['blank']))
 
+    def test_nucleus_first_whole_depth_fit_uses_in_sample_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); config,settings=synthetic_sample(root)
+            # nucleus_first fits on every slice: no held-out window can exist.
+            (root/'3_2d_aligned/tile_measured_offsets.json').write_text(json.dumps(
+                {'z_center':5.5,'sample_window':{'mode':'nucleus_first','no_tissue':False,
+                 'total_slices':40,'z_start':1,'z_stop_exclusive':41,'count':40}}))
+            options={'enabled':True,'xy_range_um':1.3,'z_range_um':8,'workers':1,'formats':['png'],
+                     'sampling':{'min_pairs':1,'max_attempts':40}}
+            report=run_alignment_stage({**config,'qc':{'alignment':options}},str(root),['tile'])
+            self.assertEqual(report['status'],'complete',report['failures'])
+            record=report['completed'][0]
+            self.assertIs(record['held_out'],False)
+            self.assertIsNone(record['fit_window'])
+            # Window nearest the median object depth, and it holds the cells at z 5-6.
+            z0,z1=record['landmark_region'][4:]
+            self.assertTrue(z0<=5 and 6<z1, record['landmark_region'])
+            self.assertEqual(record['counts']['Sox9']['common_pairs'],1)
+            self.assertIn('1 tile(s) in-sample',(root/'qc/alignment/qc_report.md').read_text())
+
     def test_fresh_images_end_to_end_resume_and_image_invalidation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); config,settings=synthetic_sample(root)

@@ -1,4 +1,11 @@
-"""Deterministic held-out sampling with fixed baseline containment pairs."""
+"""Deterministic held-out sampling with fixed baseline containment pairs.
+
+nucleus_first alignment (sample_window.mode == 'nucleus_first') fits its z_profile on the
+whole tile depth, so no Z window is held out from the fit. For those tiles `fit` is None:
+the window only has to be valid (every channel has the source slices), it is taken nearest
+the tile's median object depth (where the single saved dx/dy/dz is exact), and the record
+is marked in-sample.
+"""
 import math
 import zlib
 from pathlib import Path
@@ -25,8 +32,11 @@ def prepare_tile(tile, params):
     cells, center = validation.build_tile_vol_lists(params['filtered_dir'], tile, params['routing'], settings)
     measured_path = Path(params['align_dir']) / f'{tile}_measured_offsets.json'
     measured = load_config(measured_path) if measured_path.is_file() else {}
-    if measured.get('sample_window'):
-        window = measured['sample_window']
+    window = measured.get('sample_window') or {}
+    if window.get('mode') == 'nucleus_first':
+        fit = None
+        center = measured.get('z_center', center)
+    elif window:
         fit = (window['z_start'], window['z_stop_exclusive'])
     elif settings.get('sample_z_start_slice') is not None:
         start = settings['sample_z_start_slice']
@@ -41,7 +51,7 @@ def prepare_tile(tile, params):
     if guard is None:
         guard = max(v['max_cell_z_span'] for v in settings['z_link'].values())
     raster_guard = 0
-    for cid in channels:
+    for cid in (channels if fit is not None else []):
         for cell in cells[cid]:
             if cell['z_min'] <= fit[1] and cell['z_max'] >= fit[0]:
                 lo, hi = _effective_z_extent(cell, settings['xy_resolution_um'], settings['z_resolution_um'])
@@ -49,7 +59,7 @@ def prepare_tile(tile, params):
     guard += raster_guard
     shifts = {cid: tuple(offsets[cid][a] for a in ('dx', 'dy', 'dz')) for cid in channels}
     supports = {cid: validation.load_slice_support(tile, cid, params)[0] for cid in channels}
-    return cells, offsets, shifts, supports, fit, guard
+    return cells, offsets, shifts, supports, fit, guard, center
 
 
 def scan_footprint(params, shifts, supports, fit, guard, channels=None):
@@ -62,7 +72,8 @@ def scan_footprint(params, shifts, supports, fit, guard, channels=None):
               cid in options['soma_channels'], True, shifts[fixed]) for cid in wanted}
     return validation.valid_region_starts(
         {cid: supports[cid] for cid in wanted}, limits, params['tile_size'],
-        options['sampling']['z_size_slices'], fit, guard, True)
+        # fit None (in-sample): the placeholder window only feeds the unused independent list.
+        options['sampling']['z_size_slices'], fit or (0, 0), guard, fit is not None)
 
 
 def cohort(cells, offsets, region, fit, guard, tile_size, fixed, targets):
@@ -78,11 +89,11 @@ def cohort(cells, offsets, region, fit, guard, tile_size, fixed, targets):
     return selected, pairs, counts
 
 
-def choose_region(tile, params, cells, offsets, shifts, supports, fit, guard, saved=None):
+def choose_region(tile, params, cells, offsets, shifts, supports, fit, guard, saved=None, center=None):
     footprint, starts, _ = scan_footprint(params, shifts, supports, fit, guard)
     sample = params['options']['sampling']
     if not starts:
-        raise ValueError(f'{tile}: no valid held-out Z window')
+        raise ValueError(f'{tile}: no valid {"held-out" if fit is not None else "in-sample"} Z window')
     if saved is not None:
         region = saved
         if int(region[4]) not in starts or region[5]-region[4] != sample['z_size_slices']:
@@ -94,7 +105,13 @@ def choose_region(tile, params, cells, offsets, shifts, supports, fit, guard, sa
     rng = np.random.default_rng(sample['seed'] + zlib.crc32(tile.encode()))
     best, best_count = None, -1
     fixed, targets = params['options']['reference_channel'], params['options']['tf_channels']
-    for start in rng.permutation(starts)[:sample['max_attempts']]:
+    if fit is None and center is not None and math.isfinite(center):
+        # In-sample: nearest the median object depth first (ties: lower start).
+        half = sample['z_size_slices'] / 2
+        order = sorted(starts, key=lambda s: (abs(s + half - center), s))
+    else:
+        order = rng.permutation(starts)
+    for start in order[:sample['max_attempts']]:
         region = [*footprint, int(start), int(start)+sample['z_size_slices']]
         _, pairs, _ = cohort(cells, offsets, region, fit, guard, params['tile_size'], fixed, targets)
         count = min((len(pairs[cid]) for cid in targets), default=sample['min_pairs'])

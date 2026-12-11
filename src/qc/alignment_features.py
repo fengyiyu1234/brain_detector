@@ -15,12 +15,12 @@ def box_center(cell):
 
 
 def eligible(cell, offset, region, fit, guard, radii, size):
-    """Whole observed track stays in ROI for all shifts and outside fit interval."""
+    """Whole observed track stays in ROI for all shifts and outside fit interval (fit None: in-sample)."""
     shift = np.array([offset[k] for k in ('dx', 'dy', 'dz')])
     for z, box in cell['per_z_boxes'].items():
         if not (box[0] >= 0 and box[1] >= 0 and box[2] <= size and box[3] <= size):
             return False
-        if fit[0]-guard <= z < fit[1]+guard:
+        if fit is not None and fit[0]-guard <= z < fit[1]+guard:
             return False
         x1, y1, x2, y2 = np.asarray(box) + shift[[0, 1, 0, 1]]
         az = z + shift[2]
