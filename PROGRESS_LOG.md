@@ -2652,3 +2652,41 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 - **排队**：BME 组 `p_bme_gpu` 最多同时 4 张 L40S、单作业最长 4 天，超出会显示 QOSGrpGRES 排队。
   4 张占满时可用 `-q scavenger_gpu`（优先级 0、可能被抢占，管线能从 checkpoint 续跑）。
   集群已从 LSF 迁到 Slurm，旧 LSF `bme_gpu` 队列已关闭。
+
+## 2026-12-11 NKX/WT_66Tail 提交检测（2×L40S × 每卡 5 进程、12 核）
+
+- 样本 `X:\Fengyi\EGFR\NKX\WT_66Tail`：12-11 02:36 采集完。4 通道各 24 tile × 632 层（15168 张/通道），文件名逐一对应；tile 4、24 整个是补齐图。
+- 新建 `config/EGFR/NKX/config_EGFR_WT_66Tail.json`（复制自 FF_74T10；`pATHRESULT` = `detection_results_20261211`，
+  `output_name` = `66Tail`，拼 RFP、XY 4 倍降采样、Z 不降采样）和 `scripts/egfr/inference_WT_66Tail_{gpu,cpu}.slurm`。
+- 用户指定 2×L40S × 每卡 5 进程（不是模板的 1×L40S × 10）；12 核（10 进程 + 2）、320G。CPU 段不变（compute，8 核 / 120G）。
+- `bash submit_split.sh WT_66Tail`：检测 2656142（gpu48，09:15 开始）→ 后处理 2656143（afterok）。
+  监测：`scripts/logs/monitor_EGFR_66Tail_2656142.csv`；跑完后看 anon_gb 峰值再定 `--mem`。
+- 同日改为 1×L40S × 10 进程（用户同意）：2 卡 × 5 启动后 7 分钟 CPU 9.4/12 核、GPU 32/36%，但以前同配置整个作业 GPU 平均只有 17–30%，
+  达不到 HPC 要求的 1/3。取消 2656142/2656143，重新提交：检测 2656277 → 后处理 2656278。监测 CSV 为 `monitor_EGFR_66Tail_2656277.csv`。
+- 2656277 落在 gpu18，启动即失败（StarDist/YOLO 报 `CUDA_ERROR_DEVICE_UNAVAILABLE`，同 11-09 tsc11 的节点问题）。
+  `inference_WT_66Tail_gpu.slurm` 加 `--exclude=gpu18`，启动时同时输出 compute_mode；重新提交：检测 2656303 → 后处理 2656304（监测 CSV `monitor_EGFR_66Tail_2656303.csv`）。
+- 检测 2656303 COMPLETED（gpu19，2 h 10 min，23 个 tile，另 1 个空白 tile 沿用取消作业的结果）。全程 GPU 平均 27.8%（前 40 分钟约 41%，未达 1/3），
+  CPU 平均 7.2/12 核（seff 60%），显存峰值 15.7 GB，**进程内存 anon 峰值 43.7 GB**（320G 几乎全是页缓存）。
+
+### 2026-12-11 结论：1×L40S × 10 进程模板首次实测（WT_66Tail，作业 2656303）
+
+| 指标 | 实测 | HPC 要求 ≥ 1/3 |
+|---|---|---|
+| GPU 平均利用率 | 27.8% | 未达标 |
+| CPU（seff，12 核） | 60%（平均 7.2 核，满载时 9.7 核） | 达标 |
+| anon 峰值 / 申请内存 | 43.7 GB / 320 GB | 申请过多 |
+
+- **GPU 未达标主要因为收尾**：09:27–10:56 每 10 分钟平均 27–49%（约 36%）；10:56 起剩余 tile 不够 10 个进程分，
+  降到 15% → 12% → 3%，最后约 40 分钟卡基本空着。12-10 的预估（35–40%）只在 10 个进程都有 tile 时成立。
+- **满载时的瓶颈在 CPU（推断，未做 profile）**：每个 tile 进程按层串行，跑满约 1 核，GPU 在等。开头的层约 2–3 s/层，
+  中段的层约 4–7.5 s/层，推测是细胞更密、StarDist NMS / regionprops 更慢。单加 CPU 核数不会更快，要加进程数。
+- **预估全程利用率时要把收尾算进去**，不能用前 40 分钟的平均值外推（这次前 40 分钟约 41%，据此误判能过 1/3）。
+- **下个样本建议（都还没试）**：
+  1. 1×L40S × 14 进程、16 核（10 进程显存峰值 15.7 GB / 46 GB，够用）。只提高满载段，收尾仍会空，不保证过 1/3。
+  2. 调度改为实拍层数多的 tile 先跑，空白和层数少的最后跑，缩短收尾（要改 `run_inference.py` 的 tile 顺序；
+     注意 Stage 4 对整个文件做哈希，改了会让已完成的样本续跑时重跑一次共定位）。
+  3. `--mem` 从 320G 降到约 120G（anon 按 14 进程折算约 61 GB）；页缓存变少会不会拖慢读图，还没测。
+- **GPU 节点**：提交检测时加 `--exclude=gpu18`（11-09 和这次两次 `CUDA_ERROR_DEVICE_UNAVAILABLE`）。目前只有 WT_66Tail 的脚本加了。
+- 后处理 2656304 在跑（11:37 开始，compute，c025n01）。
+- 同日按上面建议 1、3 和节点一条更新 GPU 模板：`scripts/egfr/inference_{FF_28T4,FF_74T1,FF_74T10,FW_74T7,WT_66Tail}_gpu.slurm`
+  → 1×L40S × 14 进程、16 核、`--mem=120G`、`--exclude=gpu18`，启动时输出 compute_mode。还没用新模板跑过。建议 2（先跑大 tile）没做。
