@@ -121,6 +121,22 @@ class NucleusUnitMatching(unittest.TestCase):
                                       ['Sox9', 'Olig2'])
         self.assertEqual((moved, a['class']), (0, 'glia_RFP'))
 
+    def test_unit_evidence_is_written(self):
+        # Stage 4 writes every match_evidence entry to coloc_match_evidence.csv.
+        from src.core.coloc_sources import write_match_evidence
+        sox, olig = {'track_id': 'sx'}, {'track_id': 'ol'}
+        a = self._soma('glia_RFP')
+        a['coloc_id'] = 'coloc:a'
+        self._attach(a, 'Sox9', sox, 0.2)
+        unify_nucleus_matches([a], [[('Sox9', 0), ('Olig2', 0)]], {'Sox9': [sox], 'Olig2': [olig]},
+                              ['Sox9', 'Olig2'])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'coloc_match_evidence.csv')
+            write_match_evidence(path, [a])
+            rows = pd.read_csv(path)
+        unit = rows[rows.match_type == 'tf_nucleus_unit']
+        self.assertEqual(unit[['channel', 'reason']].values.tolist(), [['Olig2', 'added_with_nucleus']])
+
 
 if __name__ == '__main__':
     unittest.main()

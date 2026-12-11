@@ -185,6 +185,8 @@ MATCH_COLUMNS = (
     "iou", "iomin", "iou_threshold", "iomin_threshold",
     "center_distance", "center_distance_ratio",
     "center_distance_ratio_max", "xy_margin", "z_pad", "tf_gates",
+    # tf_nucleus_unit rows (stitcher.unify_nucleus_matches): why the track joined this soma.
+    "reason",
 )
 
 

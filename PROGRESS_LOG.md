@@ -2849,3 +2849,32 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 - **对 3D 验证（`src/validation`）的影响**：验证样本应避开上面 8 个（如果 07 会用于训练，ET10 也要避开）。
   没参加训练的样本：TSC 新批次全部（FF6、FF8、FF9、FF11、FF19、FW2、FW6、FW7、FW8、FW11）、旧批次 tsc12q、tsc12t、tsc18；
   EGFR 的 DT47、ETail、EMX/GSX/NKX/WT 组的样本。
+
+### 2026-12-11（续）FF8 作业 2678390 在 Stage 4 失败（写 coloc_match_evidence.csv），修复后重新提交
+
+- 16:44 失败（1 h 27 min）：`unify_nucleus_matches` 给移动 / 补上的 TF track 加的证据行带 `reason` 字段，
+  `coloc_sources.MATCH_COLUMNS` 没有这一列，`csv.DictWriter` 报 "dict contains fields not in fieldnames: 'reason'"。
+  Stage 2.5 → Stage 3 都已完成（checkpoint 有效），Stage 4 的 3A/3B 也算完了，只是没写出。
+- 修复：`MATCH_COLUMNS` 末尾加 `reason`；`pipeline_qc` 的边缘匹配检查跳过 `tf_nucleus_unit` 行（没有阈值数值，否则会被判为
+  invalid_match_evidence FAIL）。`test_nucleus_align.py` 加 1 个用例（unify 后写证据文件），9 个通过。
+- 资源：真实内存峰值约 56 GB（Stage 3 Sox9 Z-Link，1098 万框），加页缓存最高约 105 GB；CPU 效率 24%（Stage 3/4 大多单进程）。
+- 重新提交：作业 2685269（同样参数），从 checkpoint 续跑，会用新代码重算对齐 QC 和 Stage 4。
+
+### 2026-12-11（续）FF8 nucleus_first 完成（作业 2685269，55 min），与旧结果对比
+
+对比脚本（临时，scratchpad `compare_ff8.py`）直接调用 Registration_ants `stats/tsc_ctx` 的 `channel_offset.block_offsets`、
+`extract.nuclei_table`，用现有配准（tile 位置冻结，坐标系不变）的皮层板掩膜，不用先重新归区。旧结果算出的数与之前统计一致。
+
+| 指标（皮层板） | 旧 sequential_joint | 新 nucleus_first | 通过标准 |
+|---|---|---|---|
+| Sox9–Olig2 偏移 > 5 px 的块 | 36%（50 块，中位 3.2 px） | **0%**（中位 1.4 px） | ≤ 3% ✔ |
+| soma–Sox9 偏移 > 5 px 的块 | 26%（27 块，中位 3.2 px） | **0%**（中位 1.4 px） | 下降 ✔ |
+| Sox9 核中与 Olig2 共表达 | 9.0% | **15.6%** | 21–40% ✘（明显上升，但仍低于其他样本） |
+| 几何配对（IoMin≥0.7）真实 / 平移 26 µm | 201275 / 33980 = 5.9× | 355627 / 32740 = **10.9×** | 差距变大 ✔ |
+| 对齐 QC bad tile | 3 | 3（全部样本内窗口） | ≤ 3 ✔ |
+| 7_colocalization 细胞总数 | 246895 | 246454（−0.2%） | 基本不变 ✔ |
+| Sox9+ / Olig2+ / Sox9+Olig2+ 细胞 | 90777 / 21544 / 15523 | 92042 / 23441 / 19222（+1% / +9% / +24%） | |
+
+- 新的 3 个 bad tile 与旧的不同：320300_314100 GFP x −17 px（IoU 峰）、354200_336700 Olig2 x −14 px、376800_325400 GFP z −3 层
+  （旧 +2 层）。都要看原图确认；GFP 两个是 soma→soma 那一步。
+- 还没做：重新归区（第 1 步）、原图抽查、统计全流程。

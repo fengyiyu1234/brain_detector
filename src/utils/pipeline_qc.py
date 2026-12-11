@@ -583,6 +583,8 @@ class PipelineQC:
                 self.finding("coloc", "WARN", "reused_source_track", "Review tracks assigned to multiple soma; TF assignment may permit this", reused)
         borderline, invalid = Counter(), 0
         for r in self.rows(directory / "coloc_match_evidence.csv", {"match_type", "coloc_id", "channel"}, "coloc"):
+            if r["match_type"] == "tf_nucleus_unit":
+                continue  # follows its nucleus partner; no gate metrics of its own
             try:
                 if r["match_type"] == "soma_iou":
                     marginal = max(finite(r["iou"])-finite(r["iou_threshold"]), finite(r["iomin"])-finite(r["iomin_threshold"])) < self.limits["soma_match_margin"]
