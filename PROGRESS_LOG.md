@@ -2595,3 +2595,60 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 
 ### 下一步
 - 74T7 后续 tile 看跳过补齐图后的耗时和 GPU 利用率；看 MaxRSS 是否逼近 240G。
+
+### 2026-12-09 补充：74T7 每卡 5 进程实测（作业 2507077，gpu48，--mem=320G）
+- 每卡 3 进程的 2503153 中途杀掉，改 `WORKERS_PER_GPU=5 --mem=320G` 重交；gpu48 不在登录节点 DNS（srun/ssh/sstat 都连不上），
+  所以把资源监测写进 `inference_FW_74T7_gpu.slurm`（作业内后台循环，job cgroup 的 memory.current / cpu.stat + nvidia-smi，
+  每 30 s 写 `scripts/logs/monitor_EGFR_74T7_<job>.csv`）。
+- 结果：24 个 tile 81 min 跑完（COMPLETED），后处理 2507078 自动开始。
+  GPU 工作期间平均 31.5% / 24.9%（3 进程时 ~12%），显存 ~9.5 GB/卡；CPU 平均 8.3 核、峰值 ~10 核（seff 52% of 16）。
+  有细胞 tile 33–41 min（3 进程且不跳补齐图时 36–49 min）；全空 tile 0 min（之前 32–33 min）；半空 tile 8–22 min。
+- 内存：监测和 seff 都显示 320 GB（100%），从 12:39 起贴着上限 40 多分钟、期间完成 ~15 个 tile、没有 OOM；曲线线性上涨、
+  tile 结束时从不回落 → 主要是页缓存（读图 + 大 CSV），不是进程内存。Slurm 的 MaxRSS 也包含缓存，所以 3 进程时的
+  158 GB 同样不代表真实需求。下次监测应记录 memory.stat 的 anon 才能定 --mem。
+
+## 2026-12-09（续）28T4 / 74T1 / 74T10 提交检测（每卡 5 进程）
+
+- 还没检测的 EGFR 样本：`EMX/FF_28T4`（32 tile × 626 层）、`GSX/FF_74T1`（32 × 744）、`GSX/FF_74T10`（32 × 922，12-09 16:03 采集完）。
+  74T7 的检测（2507077）和后处理（2507078，3.5 h）都已 COMPLETED。
+- 按 74T7 的实测设置：
+  - config：`detection_workers_per_gpu: 5`（28T4、74T1 原来是 2）；新建 `config/EGFR/GSX/config_EGFR_FF_74T10.json`（复制自 FF_74T1，
+    `pATHRESULT` = `detection_results_20261209`，`output_name` = `74T10`）。拼接仍只拼 Olig2，XY 4 倍降采样、Z 不降采样（74T7 只拼 RFP 是它自己的设置，没有照搬）。
+  - GPU 段 slurm 由 `inference_FW_74T7_gpu.slurm` 生成（含作业内资源监测 → `scripts/logs/monitor_EGFR_<样本>_<job>.csv`）：2×L40S、16 核、`--mem=320G`、24h。
+    CPU 段由 `inference_FW_74T7_cpu.slurm` 生成（compute，8 核 / 120G / 48h，不变）。
+- `bash submit_split.sh <样本>`：28T4 2522601 → 2522602，74T1 2522603 → 2522604，74T10 2522605 → 2522606。
+  3 个 GPU 段提交时都因 QOSGrpGRES 排队（BME 组 GPU 上限），CPU 段等依赖。
+- 同日补充：用户要求所有样本都只拼 RFP。`config/EGFR/` 下另外 14 个 config 的 `direct_stitching.markers` 从 `["Olig2"]` 改成 `["RFP"]`
+  （FW_74T7 原来就是 RFP；DT47、batch4_sample4/5 没有 `direct_stitching`）。改的时候 28T4/74T1/74T10 的作业还在排队，所以会按 RFP 拼接。
+  已拼好的 Olig2 图没有删除。
+
+## 2026-12-10 EGFR GPU 检测模板改为 1×L40S × 10 进程、12 核
+
+- 起因：HPC 邮件说 74T7 等作业已没有"GPU 利用率极低"问题，但 CPU 用得少、GPU 不到 1/3 仍存在。
+- 昨天 4 个检测作业（74T7 2507077、28T4 2522601、74T1 2522603、74T10 2522605，都是 2×L40S × 每卡 5 进程、16 核）的监测：
+  CPU 平均 8.0–8.4 核，平台稳定在 ~10.3 核（每个 tile 进程 ~1 核，worker 设 `OMP_NUM_THREADS=1`），seff CPU 效率 50–52%；
+  GPU 工作期间平均每卡 18–19%（74T7 33/26%）；内存全部贴满 320G（页缓存为主，无 OOM）。
+  4 个样本的后处理也都 COMPLETED，`X:\Fengyi\EGFR` 下 10 个样本全部检测完。
+- `scripts/egfr/inference_{FF_28T4,FF_74T1,FF_74T10,FW_74T7}_gpu.slurm`：`--gres=gpu:l40s:1`、`--cpus-per-task=12`、`--mem=320G`；
+  默认传 `--workers-per-gpu 10`（`WORKERS_PER_GPU=n` 可改；覆盖 config 的 `detection_workers_per_gpu`，config 未改）。并发仍是 10 个 tile。
+  监测 CSV 新增 `anon_gb`（真实进程内存）和 `file_cache_gb`（页缓存）两列，用来定 `--mem`。新注释为英文。
+- 还没有用新模板跑过。新样本：复制一份模板改样本名/config，`bash submit_split.sh <样本>`；跑完看 GPU 利用率（预计 ~35–40%）、
+  CPU 是否接近 10–11 核、anon_gb 峰值，再定是否降 `--mem` 或调整进程数。
+
+### 写新 slurm 脚本时的资源申请参考（2026-12 HPC 两次提醒后的实测总结）
+- **GPU 和 CPU 分成两个作业**：检测（Stage 2）用 GPU 作业 `--stop-after-step detection`；之后所有阶段都是 CPU，
+  用 compute 分区作业 `--require-detection-done`，以 `--dependency=afterok` 串起来（`scripts/egfr/submit_split.sh`）。
+  一个作业跑完整条管线会让 GPU 在检测后空占几个小时，这是第一次被提醒的主要原因。
+- **CPU 核数 ≈ tile 进程总数 + 2**：每个 tile 进程实测只用 ~1 核（worker 设 `OMP_NUM_THREADS=1`），10 个进程 CPU 就稳定在 ~10 核。
+  多申请的核一直空着（16 核时 seff 只有 ~50%）；少于进程数则互相抢核、变慢。
+- **每卡进程数**：每卡 5 进程时 GPU 才 18–33%，显存 ~9.5 GB/卡，所以单卡 10 进程（~19 GB / 48 GB）还有余量。
+  优先把进程集中到更少的卡上，不要为了并发多要卡。总并发受 tile 数限制（32 tile 时 10 并发 ≈ 3–4 轮）。
+- **全 0 补齐图自动跳过**（worker 按内容判断）：全空 tile 几乎不耗时，不用为它们多留墙钟。
+- **内存**：`memory.current`、seff 和 MaxRSS 都把页缓存算进去，读图多时总会贴满 `--mem`，不代表真实需求。
+  以监测 CSV 的 `anon_gb` 峰值为准，再留余量定 `--mem`（待新模板第一次实测）。
+- **作业内监测**：GPU 段模板里的后台循环每 30 s 写 `scripts/logs/monitor_<样本>_<job>.csv`
+  （GPU 利用率/显存、job 内存、anon、页缓存、CPU 核数、进程数），不依赖 srun/ssh 能否连上计算节点（gpu48 连不上）。
+  新脚本建议复制这段；跑完用 `seff <job>` 对照。
+- **排队**：BME 组 `p_bme_gpu` 最多同时 4 张 L40S、单作业最长 4 天，超出会显示 QOSGrpGRES 排队。
+  4 张占满时可用 `-q scavenger_gpu`（优先级 0、可能被抢占，管线能从 checkpoint 续跑）。
+  集群已从 LSF 迁到 Slurm，旧 LSF `bme_gpu` 队列已关闭。
