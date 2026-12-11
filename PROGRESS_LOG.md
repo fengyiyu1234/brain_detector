@@ -2789,3 +2789,40 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
     checkpoint 列表测试通过。
 - 失败作业写出的 137 个半成品文件移到 `old_results_before_nucleus_first/3_2d_aligned_failed_run_1211_1506`
   （代码哈希变了，留着会被判为冲突）。重新提交：作业 2678390（compute_partners / scavenger，c042n01）。
+
+### 2026-12-11（续）对齐 QC：nucleus_first 样本改用“样本内”窗口
+
+- 作业 2678390 的对齐 QC 35/35 tile 全部失败：`no valid held-out Z window`。原因：nucleus_first 用全部深度拟合，
+  `measured_offsets.json` 的 `sample_window` 是 1 → 总切片数+1；QC 要求测试窗口避开拟合窗口 ± guard，所以一个都不剩。
+  各通道切片完整（663/663），偏移也很小，与通道无关。旧结果（soma_dense，220–320）35/35 正常完成。
+- 修改（`src/qc/sampling.py`、`alignment_features.py`、`alignment.py`）：`sample_window.mode == 'nucleus_first'` 时 `fit = None`：
+  - 测试窗口只要求各通道有源切片（`valid_region_starts` 的 `held_out=False`），细胞也不再按拟合窗口排除；
+  - 窗口按离 `z_center`（细胞中位深度，`offsets.json` 的单一 dx/dy/dz 在这里最准）最近排序，不再随机；
+  - tile 记录加 `held_out: false`（`fit_window: null`），图标题写 "in-sample Z"，`qc_report.md` 注明样本内 tile 数
+    （能发现明显错位，但不是独立检验）。
+  - 其他对齐模式不变。改了 `ALIGN_QC_FILES` 里的文件，对齐 QC 会全部重算一次；不影响其他阶段的 checkpoint。
+- 测试：`test_qc_alignment.py` 加 1 个 nucleus_first 端到端用例，7 个通过；`test_alignment_qc_runner`、`test_alignment_flags`、
+  `test_checkpoint_code_lists` 通过。`test_pipeline_qc.test_path_mapping_boundary` 在 Linux 上本来就失败（Windows 路径），与本次无关。
+- FF8 当前作业用的是旧 QC 代码，跑完后需单独补跑对齐 QC（`python -m src.qc.alignment --sample <results>`）。
+
+## 2026-12-11 新增 `src/validation/`：单通道 3D 检测的人工 GT 与混淆矩阵（文章用）
+
+### 起因
+- 2D 混淆矩阵难做：glia 跨度大，多数切面只有 processes 没有核，人工 2D 标注主观。改为评估单个 MADM 通道 Stage 3 z 连接后的结果（每个细胞一个 track）。
+
+### 流程（三步，每个样本一个 session，最后合并计算）
+1. **抽样（HPC）** `python -m src.validation.sample_blocks --config <样本config>`
+   - 默认每通道 5 块（256×256 px × 12 层，四周多显示 32 px / 4 层），只在 tile 非重叠中心区（overlap + 48 px 以内不抽），避开拼接去重的影响。
+   - 有组织的块 = Sox9 检测 ≥ 20（与被评估通道无关）。分两层：有该通道 track 的块抽 4 块（深度等分 4 段各 1 块），无 track 的块抽 1 块（查空白区漏检）。各层候选数记入 `session.json`。
+   - track 通过 detection_id 对回该通道自己的原始 tile 图（RFP 直接查 `2_2d_filtered`；GFP 的 `fused2d` 经 `3_2d_aligned_fusion` 的 winner 找到 GFP/GFP2 原始框），不经过通道对齐和拼接。层号按 `source_image` 文件名定位（`raw_z` = 排序序号 + 1，代码不依赖这一点）。
+   - 每个细胞只显示中间层的一个框（用户要求）。session 文件夹自带裁剪图（GFP 另带第二曝光）、pred 表，坐标都是裁剪内的，拷到 PC 直接用。
+   - FF6 试跑（结果写在临时目录，没写进结果目录）：约 5 分钟。GFP 计分框内 17/14/1/1/0 个 track，RFP 16/1/2/1/0；把框叠到原图上看，位置都对。
+2. **复查 GUI（PC，napari）** `python -m src.validation.review_app <session>`：默认在预测上修改（保留 = TP、删除 = FP、新画 = FN、改类别 = 分类错误，不需要匹配阈值）；`--blind` 从空白开始标，评估时按位置匹配（z 在 track 范围 ±1 层内、xy 中心距离 ≤ 0.5 × 框边长，可调）。快捷键 n/g/u/c/v/,/.；每次修改自动保存。
+3. **混淆矩阵** `python -m src.validation.confusion <session1> <session2> ... --out <目录>`：每通道 + 合并的 3×3 矩阵（GT neuron/glia/无细胞 × pipeline neuron/glia/漏检，CSV/PNG/PDF）、P/R/F1、匹配细胞的分类准确率、分类别 P/R/F1、按块 bootstrap 95% CI（在 样本×通道×分层 内重抽样）、按分层大小加权的估计、逐细胞结果、GT 的 tile 坐标。只算标为 reviewed 的块。
+
+### 验证
+- `tests/test_validation_gt3d.py`（12 个）通过。GUI 用 napari 0.7.1 的无渲染 ViewerModel 测过加框、改类别、不确定、删除、移动、复制、切换块、保存（HPC 没有 OpenGL，真实界面要在 PC 上试）。
+- 不在任何 checkpoint hash 列表里，不影响 pipeline。
+
+### 下一步
+- 选样本：建议只用没参加训练的样本，6–8 个，覆盖 TSC 新旧批次和 EGFR。

@@ -1,0 +1,255 @@
+"""Shared code for 3D ground-truth review of per-channel Stage 3 tracks.
+
+A review session (one sample) is a self-contained folder written by ``src.validation.sample_blocks``:
+
+    session.json                        sampling parameters, strata, block list
+    blocks/<block_id>/block.json        tile, crop origin (tile stack index), scoring box
+    blocks/<block_id>/image.tif         uint16 crop (Z, Y, X) of the channel's raw tile
+    blocks/<block_id>/image2.tif        second exposure crop (double-exposure channels only)
+    blocks/<block_id>/pred_tracks.csv   one row per Stage 3 track: box on its middle layer
+    blocks/<block_id>/gt_cells.csv      written by the review GUI
+    blocks/<block_id>/review.json       written by the review GUI
+
+All coordinates inside a session are crop-local pixels (x, y) and crop-local slice
+indices (z), so the folder can be opened from any machine.
+
+Each cell is shown and annotated as one box on one layer (its middle layer).
+Scoring in "edit" mode (GT made by correcting the predictions) needs no matching:
+a kept prediction is a TP, a deleted one an FP, a drawn box an FN. "blind" mode (GT
+drawn from scratch) matches GT and predictions geometrically.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import math
+import os
+from datetime import datetime
+
+import numpy as np
+
+CLASSES = ("neuron", "glia")
+LABELS = CLASSES + ("none",)
+GT_COLUMNS = ["cell_id", "class", "x1", "y1", "x2", "y2", "z", "origin", "source_track_id",
+              "uncertain"]
+TRACK_COLUMNS = ["track_id", "class", "x1", "y1", "x2", "y2", "z", "z_min", "z_max", "n_members"]
+MATCH_DEFAULTS = {"z_tol": 1, "dist_frac": 0.5, "min_radius_px": 4.0}
+
+
+def base_class(value) -> str:
+    """'neuron_RFP' -> 'neuron'."""
+    return str(value).split("_")[0]
+
+
+def now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+# ── Session I/O ─────────────────────────────────────────────────────────────
+
+def load_session(session_dir: str) -> dict:
+    with open(os.path.join(session_dir, "session.json"), encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def block_dir(session_dir: str, block_id: str) -> str:
+    return os.path.join(session_dir, "blocks", block_id)
+
+
+def load_block_meta(session_dir: str, block_id: str) -> dict:
+    with open(os.path.join(block_dir(session_dir, block_id), "block.json"), encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def read_rows(path: str) -> list[dict]:
+    if not os.path.isfile(path):
+        return []
+    with open(path, newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+def write_rows(path: str, columns: list[str], rows: list[dict]) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(tmp, path)
+
+
+def write_json(path: str, value) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(value, handle, indent=2)
+    os.replace(tmp, path)
+
+
+def _as_bool(value) -> bool:
+    return str(value).strip().lower() in ("1", "true", "yes")
+
+
+def load_pred_tracks(session_dir: str, block_id: str) -> list[dict]:
+    rows = read_rows(os.path.join(block_dir(session_dir, block_id), "pred_tracks.csv"))
+    for row in rows:
+        for key in ("x1", "y1", "x2", "y2"):
+            row[key] = float(row[key])
+        for key in ("z", "z_min", "z_max", "n_members"):
+            row[key] = int(float(row[key]))
+    return rows
+
+
+def gt_from_predictions(tracks: list[dict]) -> list[dict]:
+    """Initial ground truth for edit mode: the pipeline's tracks, to be corrected."""
+    return [{"cell_id": f"p{i}", "class": t["class"], "x1": t["x1"], "y1": t["y1"],
+             "x2": t["x2"], "y2": t["y2"], "z": t["z"], "origin": "pred",
+             "source_track_id": t["track_id"], "uncertain": False}
+            for i, t in enumerate(tracks)]
+
+
+def load_gt(session_dir: str, block_id: str) -> list[dict] | None:
+    path = os.path.join(block_dir(session_dir, block_id), "gt_cells.csv")
+    if not os.path.isfile(path):
+        return None
+    rows = read_rows(path)
+    for row in rows:
+        for key in ("x1", "y1", "x2", "y2"):
+            row[key] = float(row[key])
+        row["z"] = int(float(row["z"]))
+        row["uncertain"] = _as_bool(row.get("uncertain", ""))
+        if row["class"] not in CLASSES:
+            raise ValueError(f"{path}: unknown class {row['class']!r}")
+    return rows
+
+
+def save_gt(session_dir: str, block_id: str, cells: list[dict]) -> None:
+    write_rows(os.path.join(block_dir(session_dir, block_id), "gt_cells.csv"), GT_COLUMNS, cells)
+
+
+def load_review(session_dir: str, block_id: str) -> dict:
+    path = os.path.join(block_dir(session_dir, block_id), "review.json")
+    if not os.path.isfile(path):
+        return {"status": "todo"}
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def save_review(session_dir: str, block_id: str, review: dict) -> None:
+    write_json(os.path.join(block_dir(session_dir, block_id), "review.json"), review)
+
+
+# ── Scoring ─────────────────────────────────────────────────────────────────
+
+def box_center(cell: dict) -> tuple[float, float, float]:
+    return (cell["x1"] + cell["x2"]) / 2, (cell["y1"] + cell["y2"]) / 2, cell["z"]
+
+
+def inside(cell: dict, inner: dict) -> bool:
+    """Is the cell's centre in the scoring box (half-open, crop coordinates)?"""
+    x, y, z = box_center(cell)
+    return (inner["x0"] <= x < inner["x1"] and inner["y0"] <= y < inner["y1"]
+            and inner["z0"] <= z < inner["z1"])
+
+
+def _pair_cost(gt: dict, pred: dict, params: dict) -> float | None:
+    """Normalised xy distance if a blind GT cell and a track can be the same cell."""
+    if not pred["z_min"] - params["z_tol"] <= gt["z"] <= pred["z_max"] + params["z_tol"]:
+        return None
+    gx, gy, _ = box_center(gt)
+    px, py, _ = box_center(pred)
+    size = ((gt["x2"] - gt["x1"]) + (gt["y2"] - gt["y1"])) / 2
+    radius = max(params["min_radius_px"], params["dist_frac"] * size)
+    dist = math.hypot(gx - px, gy - py)
+    return dist / radius if dist <= radius else None
+
+
+def match_cells(gt: list[dict], pred: list[dict], mode: str,
+                params: dict | None = None) -> list[tuple[int, int]]:
+    """One-to-one (gt_index, pred_index) pairs.
+
+    edit:  a GT cell kept from a prediction is that track (source_track_id); nothing else.
+    blind: minimum-cost assignment on normalised xy distance, among pairs whose GT layer
+           lies within the track's z range +- z_tol and whose centres are close enough.
+    """
+    if mode == "edit":
+        by_track = {p["track_id"]: j for j, p in enumerate(pred)}
+        pairs = []
+        for i, cell in enumerate(gt):
+            j = by_track.get(cell.get("source_track_id") or "")
+            if cell.get("origin") == "pred" and j is not None:
+                pairs.append((i, j))
+        if len({j for _, j in pairs}) != len(pairs):
+            raise ValueError("Two GT cells point to the same predicted track")
+        return pairs
+    if mode != "blind":
+        raise ValueError(f"Unknown review mode {mode!r}")
+    from scipy.optimize import linear_sum_assignment
+
+    params = {**MATCH_DEFAULTS, **(params or {})}
+    if not gt or not pred:
+        return []
+    big = 1e6
+    cost = np.full((len(gt), len(pred)), big)
+    for i, cell in enumerate(gt):
+        for j, track in enumerate(pred):
+            value = _pair_cost(cell, track, params)
+            if value is not None:
+                cost[i, j] = value
+    rows, cols = linear_sum_assignment(cost)
+    return sorted((int(i), int(j)) for i, j in zip(rows, cols) if cost[i, j] < big)
+
+
+def score_block(gt: list[dict], pred: list[dict], inner: dict, mode: str,
+                params: dict | None = None) -> list[dict]:
+    """Outcome rows for one block: only cells whose centre is in the scoring box.
+
+    gt_class / pred_class use 'none' for "no cell" / "not detected". A pair counts when
+    the GT centre is inside the scoring box. A GT cell marked uncertain is a don't-care:
+    its matched track is not counted and an unmatched uncertain cell is not a miss.
+    """
+    pairs = match_cells(gt, pred, mode, params)
+    out = []
+    matched_gt = {i for i, _ in pairs}
+    matched_pred = {j for _, j in pairs}
+    for i, j in pairs:
+        g, p = gt[i], pred[j]
+        if not g["uncertain"] and inside(g, inner):
+            out.append(dict(gt_class=g["class"], pred_class=p["class"], gt_id=g["cell_id"],
+                            track_id=p["track_id"]))
+    for i, g in enumerate(gt):
+        if i not in matched_gt and not g["uncertain"] and inside(g, inner):
+            out.append(dict(gt_class=g["class"], pred_class="none", gt_id=g["cell_id"], track_id=""))
+    for j, p in enumerate(pred):
+        if j not in matched_pred and inside(p, inner):
+            out.append(dict(gt_class="none", pred_class=p["class"], gt_id="", track_id=p["track_id"]))
+    return out
+
+
+def confusion(outcomes: list[dict]) -> np.ndarray:
+    """3x3 counts, rows GT (neuron, glia, none), columns prediction (neuron, glia, none).
+    The none/none cell (true negatives) is undefined for detection and stays 0."""
+    mat = np.zeros((3, 3), dtype=int)
+    for row in outcomes:
+        mat[LABELS.index(row["gt_class"]), LABELS.index(row["pred_class"])] += 1
+    return mat
+
+
+def _ratio(num, den):
+    return float(num / den) if den else None
+
+
+def metrics_from_confusion(mat: np.ndarray) -> dict:
+    """Detection and classification metrics from a 3x3 matrix (counts or weighted counts)."""
+    mat = np.asarray(mat, dtype=float)
+    tp, fp, fn = mat[:2, :2].sum(), mat[2, :2].sum(), mat[:2, 2].sum()
+    out = dict(tp=tp, fp=fp, fn=fn,
+               precision=_ratio(tp, tp + fp), recall=_ratio(tp, tp + fn),
+               f1=_ratio(2 * tp, 2 * tp + fp + fn),
+               class_accuracy_matched=_ratio(np.trace(mat[:2, :2]), tp))
+    for k, name in enumerate(CLASSES):
+        tp_c, pred_c, gt_c = mat[k, k], mat[:, k].sum(), mat[k, :].sum()
+        out[f"{name}_n_gt"] = gt_c
+        out[f"{name}_n_pred"] = pred_c
+        out[f"{name}_precision"] = _ratio(tp_c, pred_c)
+        out[f"{name}_recall"] = _ratio(tp_c, gt_c)
+        out[f"{name}_f1"] = _ratio(2 * tp_c, pred_c + gt_c)
+    return {k: (float(v) if v is not None else None) for k, v in out.items()}
