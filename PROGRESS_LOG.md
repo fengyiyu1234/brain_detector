@@ -2936,7 +2936,7 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 
 - 新建 `config/EGFR/NKX/config_EGFR_FW_66T4.json`（复制自 WT_66Tail；`pATHRESULT` = `detection_results_20261212`，`output_name` = `66T4`，只拼 RFP，
   对齐模式仍是 sequential_joint，和现有 EGFR 样本一致）和 `scripts/egfr/inference_FW_66T4_{gpu,cpu}.slurm`。
-- 检测段（用户指定 2 卡 × 12 进程，24 个 tile 同时跑）：2×L40S、24 核（22 个有图 tile × 1 核 + 2）、180G（22 进程 anon 估计 ~96 GB）、`--exclude=gpu18`。
+- 检测段（用户先定 2 卡 × 12，看过下表估算后改为 1 卡 × 24 进程，24 个 tile 同时跑）：1×L40S、24 核（22 个有图 tile × 1 核 + 2）、180G（22 进程 anon 估计 ~96 GB）、`--exclude=gpu18`。
   后处理段不变：8 核 / 120G（实测 CPU 效率 74T7 40%、66Tail 44%）。
 - 用 66Tail（2656303）每个 tile 的耗时、层数和总 GPU 工作量估算 66T4（有图 10609 层，最长的 tile 决定总时间）：
 
