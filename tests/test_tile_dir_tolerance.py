@@ -26,6 +26,25 @@ class ResolveTileDirTests(unittest.TestCase):
         got = resolve_tile_dir(self.root, os.path.join("496800", "496800_340700"))
         self.assertEqual(got, os.path.join(self.root, "496700", "496700_340600"))
 
+    def test_drifted_row_beside_exact_row(self):
+        # FW_66T4: 488nm has 249100/ (other tiles) and 249200/249200_297800.
+        for rel in ("249100/249100_309100", "249200/249200_297800"):
+            os.makedirs(os.path.join(self.root, rel))
+        got = resolve_tile_dir(self.root, os.path.join("249100", "249100_297800"))
+        self.assertEqual(got, os.path.join(self.root, "249200", "249200_297800"))
+        got = resolve_tile_dir(self.root, os.path.join("249100", "249100_309100"))
+        self.assertEqual(got, os.path.join(self.root, "249100", "249100_309100"))
+
+    def test_equidistant_rows_raise_only_when_both_hold_the_tile(self):
+        os.makedirs(os.path.join(self.root, "249000", "249000_297800"))
+        os.makedirs(os.path.join(self.root, "249200", "249200_309100"))
+        rel = os.path.join("249100", "249100_297800")
+        self.assertEqual(resolve_tile_dir(self.root, rel),
+                         os.path.join(self.root, "249000", "249000_297800"))
+        os.makedirs(os.path.join(self.root, "249200", "249200_297800"))
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            resolve_tile_dir(self.root, rel)
+
     def test_out_of_tolerance_returns_missing_exact_path(self):
         rel = os.path.join("496700", "496700_352000")
         got = resolve_tile_dir(self.root, rel)

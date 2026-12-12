@@ -2922,3 +2922,29 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
   要点：astro 绝对数量 FF 是 FW 的 1.81 倍（p_adj 0.007），百分比没有一项主要检验过校正；新批次皮层体积两组本身就不同（FF 24.6 vs FW 15.2 mm³）。
 - 通道错位 > 5 px 的块在所有样本里都是 0%。
 - 还没做：坏 tile 的原图抽查；EGFR 的 nucleus_first 重跑。
+
+### 2026-12-12 修复 tile 目录名容差匹配漏掉行目录偏移的情况（EGFR NKX/FW_66T4）
+
+- FW_66T4：488nm 的 tile 1 叫 `249200/249200_297800`，其他通道是 `249100/249100_297800`（差 100 = 10 µm）。各通道都是 24 tile × 619 层，z 编号一致。
+- `resolve_tile_dir`（容差 < 1000，2026-10-28 加的）原来先进入同名行目录 `249100/`，里面没有这个 tile 就放弃，不看旁边的 `249200/`。
+  后果：488nm 当作缺失，Stage 1 会写出空的 Olig2 CSV。现在按距离依次找容差内的行目录；原来能找到的 tile 结果不变。
+- 函数在 `SOLVE_CODE` 里，hash 变了。新增 `SOLVE_CODE_EQUIVALENT`（`tile_position_pipeline.py`）把新 hash 对应到旧 hash `2e24d22e…`，已完成样本的 Stage 2.9 不失效。
+- 测试：`tests/test_tile_dir_tolerance.py` 加 2 个用例。
+- 注意：容差只解决目录配对，实际位移由 Stage 2.5 对齐吸收，`xy_search_range_px` = 30 px ≈ 19.5 µm；差 100 ≈ 15 px 在范围内，差 200 ≈ 31 px 会超出。
+
+### 2026-12-12 NKX/FW_66T4 配置和 slurm（还没提交作业）
+
+- 新建 `config/EGFR/NKX/config_EGFR_FW_66T4.json`（复制自 WT_66Tail；`pATHRESULT` = `detection_results_20261212`，`output_name` = `66T4`，只拼 RFP，
+  对齐模式仍是 sequential_joint，和现有 EGFR 样本一致）和 `scripts/egfr/inference_FW_66T4_{gpu,cpu}.slurm`。
+- 检测段（用户指定 2 卡 × 12 进程，24 个 tile 同时跑）：2×L40S、24 核（22 个有图 tile × 1 核 + 2）、180G（22 进程 anon 估计 ~96 GB）、`--exclude=gpu18`。
+  后处理段不变：8 核 / 120G（实测 CPU 效率 74T7 40%、66Tail 44%）。
+- 用 66Tail（2656303）每个 tile 的耗时、层数和总 GPU 工作量估算 66T4（有图 10609 层，最长的 tile 决定总时间）：
+
+| 配置 | 预计时长 | 全程 GPU 平均利用率（每卡） | 平均 CPU |
+|---|---|---|---|
+| 1 卡 × 10 | 108 min | 31% | 8 核 |
+| 1 卡 × 14 | 86 min | 39% | 10 核 |
+| 1 卡 × 24 | 62 min | 54%（显存约 38/46 GB，没试过） | 14 核 |
+| 2 卡 × 12 | 62 min | 27%（范围 25–29%） | 14 核 |
+
+  假设 GPU 利用率随进程数线性增加（每进程约 3.8%），进程之间不互相拖慢。跑完用监测 CSV 核对。

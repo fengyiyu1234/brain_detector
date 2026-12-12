@@ -110,39 +110,50 @@ def _name_coords(name):
 def resolve_tile_dir(channel_root, rel_tile_path, tolerance=TILE_NAME_TOLERANCE):
     """Map the anchor channel's relative tile path into another channel's directory.
 
-    Exact paths win. Otherwise each missing numeric path component ('451400' or
-    '451400_340700') is matched to the sibling directory whose coordinates all lie
-    within `tolerance`; the nearest one is used and a tie raises. Returns the exact
-    (nonexistent) path when nothing matches, so callers keep their missing-dir handling.
+    Exact paths win. Otherwise each numeric path component ('451400' or '451400_340700')
+    is matched to sibling directories whose coordinates all lie within `tolerance`,
+    exact name first, then nearest. A row directory that does not contain the tile is
+    skipped for the next nearest one: a channel can hold both '249100' and a drifted
+    '249200' with the tile only in the latter. Equidistant matches raise. Returns the
+    exact (nonexistent) path when nothing matches, so callers keep their missing-dir
+    handling.
     """
     exact = os.path.join(channel_root, rel_tile_path)
     if os.path.isdir(exact):
         return exact
-    current = channel_root
-    for part in os.path.normpath(rel_tile_path).split(os.sep):
+
+    def search(current, parts):
+        if not parts:
+            return current
+        part, rest = parts[0], parts[1:]
         candidate = os.path.join(current, part)
         if os.path.isdir(candidate):
-            current = candidate
-            continue
+            found = search(candidate, rest)
+            if found is not None:
+                return found
         want = _name_coords(part)
         if want is None or not os.path.isdir(current):
-            return exact
-        matches = []
+            return None
+        by_distance = {}
         for name in os.listdir(current):
             got = _name_coords(name)
-            if got is None or len(got) != len(want) or not os.path.isdir(os.path.join(current, name)):
+            if (name == part or got is None or len(got) != len(want)
+                    or not os.path.isdir(os.path.join(current, name))):
                 continue
             distance = max(abs(a - b) for a, b in zip(got, want))
             if distance < tolerance:
-                matches.append((distance, name))
-        if not matches:
-            return exact
-        matches.sort()
-        if len(matches) > 1 and matches[0][0] == matches[1][0]:
-            raise ValueError(f"Ambiguous tile directory for {part} in {current}: "
-                             f"{[name for _, name in matches]}")
-        current = os.path.join(current, matches[0][1])
-    return current
+                by_distance.setdefault(distance, []).append(name)
+        for distance in sorted(by_distance):
+            found = [path for path in (search(os.path.join(current, name), rest)
+                                       for name in sorted(by_distance[distance]))
+                     if path is not None]
+            if len(found) > 1:
+                raise ValueError(f"Ambiguous tile directory for {part} in {current}: {found}")
+            if found:
+                return found[0]
+        return None
+
+    return search(channel_root, os.path.normpath(rel_tile_path).split(os.sep)) or exact
 
 
 def anchor_slice_key(stem, channel_tile, anchor_tile):

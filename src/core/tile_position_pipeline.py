@@ -55,9 +55,21 @@ SOLVE_CODE = (
 )
 
 
+# Solver code hash -> older hash whose finished positions it would reproduce exactly.
+# Any further edit to the hashed code gives an unlisted hash and invalidates as usual.
+SOLVE_CODE_EQUIVALENT = {
+    # 2026-12-12: resolve_tile_dir also searches neighbouring row directories. It only
+    # changes tiles whose image directory was not found (or tied) before, and Stage 2.9
+    # stopped on those, so no finished sample is affected.
+    '2c4c0ec0ab9e7992eb4534859b18730e7ada248ef8530c63e11e8893af8d1290':
+        '2e24d22e3c87be2791add973696a0eaee2a7a0aa0f46d7cdc838d794e5467836',
+}
+
+
 def solver_code_sha256():
     import src.core.solve_tile_positions as solver
-    return code_sha256(solver, SOLVE_CODE, SOLVE_LOG_CALLS)
+    digest = code_sha256(solver, SOLVE_CODE, SOLVE_LOG_CALLS)
+    return SOLVE_CODE_EQUIVALENT.get(digest, digest)
 
 
 def _file_hashes(paths):
