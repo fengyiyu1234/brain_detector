@@ -11,6 +11,7 @@ from ultralytics import YOLO
 import logging
 from tqdm import tqdm
 from .stitcher import stitchDetection
+from .patch_grid import padded_size, patch_origins
 from src.utils.image import normalize_for_detection
 from src.core.provenance import stable_id, file_stamp, file_sha256, atomic_json
 from concurrent.futures import ThreadPoolExecutor
@@ -385,8 +386,8 @@ def process_single_tile(i, pATHTEST, config):
                         img_infer = cv2.cvtColor(norm_img, cv2.COLOR_GRAY2BGR)
 
                         xsize, ysize, step_win = dp['xsize'], dp['ysize'], dp['step']
-                        H_pad = H0 if (H0-ysize)%step_win == 0 else H0-H0%step_win+ysize
-                        W_pad = W0 if (W0-xsize)%step_win == 0 else W0-W0%step_win+xsize
+                        H_pad = padded_size(H0, ysize, step_win)
+                        W_pad = padded_size(W0, xsize, step_win)
 
                         fullimg_pad = np.zeros((H_pad, W_pad, 3), dtype=np.uint8)
                         fullimg_pad[0:H0, 0:W0] = img_infer
@@ -412,8 +413,9 @@ def process_single_tile(i, pATHTEST, config):
                                         boxes, scores[:, np.newaxis], labels[:, np.newaxis],
                                         patch_coords)))
 
-                        for x in range(0, W_pad, step_win):
-                            for y in range(0, H_pad, step_win):
+                        # 只取完整 patch：多切的窄 patch 会在 tile 右/下边缘检出过多细胞（见 patch_grid）
+                        for x in patch_origins(W0, xsize, step_win):
+                            for y in patch_origins(H0, ysize, step_win):
                                 patch = fullimg_pad[y:y+ysize, x:x+xsize]
                                 if patch.max() < 10: continue
 
