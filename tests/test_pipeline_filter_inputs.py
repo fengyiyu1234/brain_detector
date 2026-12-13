@@ -8,7 +8,6 @@ from pathlib import Path
 import pandas as pd
 
 from scripts.run_inference import prepare_alignment_inputs, validate_global_checkpoints
-from src.core.point_cloud_aligner import tile_alignment_done
 
 
 COLUMNS = ["slice_name", "x1", "y1", "x2", "y2", "class", "score", "mean", "z"]
@@ -74,26 +73,6 @@ class PipelineFilterInputTests(unittest.TestCase):
             stale = validate_global_checkpoints(
                 derived, ["tile_a"], [{"id": "GFP"}])
             self.assertEqual(stale, {"GFP"})
-
-    def test_alignment_checkpoint_is_stale_when_filtered_input_changes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / "filtered"
-            aligned = Path(tmp) / "aligned"
-            source.mkdir()
-            aligned.mkdir()
-            name = "tile_a_GFP_result.csv"
-            row = [["z1", 0, 0, 10, 10, "neuron", .9, 50, 1]]
-            pd.DataFrame(row, columns=COLUMNS).to_csv(source / name, index=False)
-            pd.DataFrame(row, columns=COLUMNS).to_csv(aligned / name, index=False)
-            (aligned / "tile_a_offsets.json").write_text("{}", encoding="utf-8")
-            old = os.path.getmtime(source / name) + 10
-            os.utime(aligned / name, (old, old))
-            self.assertTrue(tile_alignment_done(
-                "tile_a", str(source), str(aligned), [{"id": "GFP"}]))
-            newer = old + 10
-            os.utime(source / name, (newer, newer))
-            self.assertFalse(tile_alignment_done(
-                "tile_a", str(source), str(aligned), [{"id": "GFP"}]))
 
 
 if __name__ == "__main__":

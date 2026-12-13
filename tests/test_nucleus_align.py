@@ -138,6 +138,18 @@ class NucleusUnitMatching(unittest.TestCase):
         self.assertEqual(unit[['channel', 'reason']].values.tolist(), [['Olig2', 'added_with_nucleus']])
 
 
+class AlwaysOnTest(unittest.TestCase):
+    def test_pre_align_runs_ignore_the_config(self):
+        from scripts.run_inference import always_nucleus_first
+        for pre, tf in (({}, {}), ({'nucleus_first': False}, {'nucleus_unit_match': False})):
+            config = always_nucleus_first({'pipeline_mode': 'pre_align', 'pre_align_params': pre,
+                                           'z_linker': {'tf': tf}})
+            self.assertIs(config['pre_align_params']['nucleus_first'], True)
+            self.assertIs(config['z_linker']['tf']['nucleus_unit_match'], True)
+        self.assertEqual(always_nucleus_first({'pipeline_mode': 'post_align'}),
+                         {'pipeline_mode': 'post_align'})
+
+
 if __name__ == '__main__':
     unittest.main()
 

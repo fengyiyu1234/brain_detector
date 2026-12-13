@@ -64,10 +64,9 @@ from src.core.z_linker import stage3_link_params
 from src.core.align_window import WINDOW_FILE, resolve_window_mode, tile_windows
 from src.core import nucleus_align
 from src.core.point_cloud_aligner import (
-    align_tile, tile_alignment_done,
     resolve_align_settings, check_align_settings, save_align_settings,
     validate_alignment_frame, validate_stitching_xml_frame,
-    validate_cached_geometry, validate_measurement_source,
+    validate_cached_geometry,
 )
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
@@ -133,11 +132,14 @@ def run_stage3_channel_pool(routing, n_workers, src_dir, global_2d_dir, channel_
     return results
 
 
-def _tile_aligned(tile_name, det_dir, align_dir, routing, settings):
-    """Completion check of one tile for whichever alignment mode the settings select."""
-    if settings.get('nucleus_first'):
-        return nucleus_align.tile_done(tile_name, det_dir, align_dir, routing, settings)
-    return tile_alignment_done(tile_name, det_dir, align_dir, routing)
+def always_nucleus_first(config):
+    """Pre-align runs always use the nucleus_first alignment and nucleus-unit matching.
+
+    Neither is a config choice: both keys are set here, whatever the config says."""
+    if config.get('pipeline_mode') == 'pre_align':
+        config.setdefault('pre_align_params', {})['nucleus_first'] = True
+        config.setdefault('z_linker', {}).setdefault('tf', {})['nucleus_unit_match'] = True
+    return config
 
 
 def run_align_pool(tile_paths, n_workers, det_dir, align_dir, routing, settings, windows=None):
@@ -150,8 +152,7 @@ def run_align_pool(tile_paths, n_workers, det_dir, align_dir, routing, settings,
     missing = []
     with _single_threaded_children(), ProcessPoolExecutor(
             max_workers=n_workers, mp_context=mp.get_context('spawn')) as pool:
-        fn = nucleus_align.align_tile if settings.get('nucleus_first') else align_tile
-        futs = {pool.submit(fn, p, det_dir, align_dir, routing, settings,
+        futs = {pool.submit(nucleus_align.align_tile, p, det_dir, align_dir, routing, settings,
                             (windows or {}).get(os.path.basename(p))): p for p in tile_paths}
         for fut in tqdm(as_completed(futs), total=len(futs), desc="Pre-Align Tiles"):
             try:
@@ -166,10 +167,9 @@ def run_align_pool(tile_paths, n_workers, det_dir, align_dir, routing, settings,
 
 
 def compute_sample_windows(tile_paths, anchor_root, channel_roots, settings, align_dir):
-    """Non-blank windows/ranges for the tiles still to align, merged into _sample_windows.json.
+    """Non-blank ranges of the tiles still to align, merged into _sample_windows.json.
 
-    nonblank_center uses start/stop; soma_dense uses first/last_nonblank as its bounds.
-    """
+    The alignment uses the whole depth; it only reads start=None (no tissue) from here."""
     windows = tile_windows(tile_paths, anchor_root, channel_roots,
                            settings['sample_z_center_count'], settings['blank_image_max_bytes'])
     path = os.path.join(align_dir, WINDOW_FILE)
@@ -545,7 +545,7 @@ if __name__ == '__main__':
                         help='Fail instead of running Stage 2 detection when raw CSVs are missing (CPU-only jobs)')
     parser.set_defaults(alignment_qc=None)
     args = parser.parse_args()
-    config = expand_result_date(load_config(args.config))
+    config = always_nucleus_first(expand_result_date(load_config(args.config)))
     if args.workers_per_gpu is not None:
         config['detection_workers_per_gpu'] = args.workers_per_gpu
     config.setdefault('detection_workers_per_gpu', 1)
@@ -613,12 +613,10 @@ if __name__ == '__main__':
         }
         if contrast_filter:
             align_settings['contrast_filter'] = contrast_filter
-        validate_measurement_source(derived['pATH_ALIGN_OFFSETS'], align_settings)
         check_align_settings(derived['pATH_ALIGN_OFFSETS'], align_settings)
         validate_stitching_xml_frame(paths.get('pATHXML'), align_settings['stitching_reference_channel'])
         logging.info(f"Stitching frame: {align_settings['stitching_reference_channel']}")
-        logging.info(f"Pre-align 参考通道: {align_settings['reference_channel']}，"
-                     f"TF 对齐方式: {align_settings['tf_align_mode']}")
+        logging.info(f"Pre-align 参考通道: {align_settings['reference_channel']}")
 
     # Expand double-exposure channels for Stage 2 detection.
     # Later stages use the original routing configuration because fusion
@@ -725,9 +723,9 @@ if __name__ == '__main__':
     if pipeline_mode == 'pre_align':
         align_done_flag = os.path.join(derived['pATH_ALIGN_OFFSETS'], "_align_done.flag")
         if (os.path.exists(align_done_flag) and all(
-                _tile_aligned(os.path.basename(p),
-                              derived['pATH_DET_PREALIGN_FILTERED'],
-                              derived['pATH_ALIGN_OFFSETS'], routing_config, align_settings)
+                nucleus_align.tile_done(os.path.basename(p),
+                                        derived['pATH_DET_PREALIGN_FILTERED'],
+                                        derived['pATH_ALIGN_OFFSETS'], routing_config, align_settings)
                 for p in pATHTILE_all)):
             logging.info("✔️ Checkpoint 2.5 达成: 通道点云对齐已完成，直接读取对齐结果。")
         else:
@@ -740,8 +738,9 @@ if __name__ == '__main__':
 
             # Skip completed tiles; the offsets JSON is written last as a completion marker.
             todo = [p for p in pATHTILE
-                    if not _tile_aligned(os.path.basename(p), derived['pATH_DET_PREALIGN_FILTERED'],
-                                         derived['pATH_ALIGN_OFFSETS'], routing_cfg_align, align_settings)]
+                    if not nucleus_align.tile_done(
+                        os.path.basename(p), derived['pATH_DET_PREALIGN_FILTERED'],
+                        derived['pATH_ALIGN_OFFSETS'], routing_cfg_align, align_settings)]
             sample_windows = None
             if align_settings.get('sample_z_mode') in ('nonblank_center', 'soma_dense') and todo:
                 sample_windows = compute_sample_windows(
@@ -754,7 +753,7 @@ if __name__ == '__main__':
                                           derived['pATH_ALIGN_OFFSETS'], routing_cfg_align, align_settings,
                                           sample_windows)
 
-            if align_settings.get('nucleus_first') and not missing_csvs:
+            if not missing_csvs:
                 filled = nucleus_align.fill_unmeasured(
                     [os.path.basename(p) for p in pATHTILE_all], derived['pATH_DET_PREALIGN_FILTERED'],
                     derived['pATH_ALIGN_OFFSETS'], routing_cfg_align, align_settings)

@@ -127,6 +127,7 @@ class PipelineEntryResumeTests(unittest.TestCase):
         import subprocess
         import sys
         from src.core.detection_filter import resolve_filter_params
+        from src.core import nucleus_align
         from src.core.point_cloud_aligner import resolve_align_settings, save_align_settings
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); results = root / 'results'; images = root / 'images'
@@ -135,23 +136,29 @@ class PipelineEntryResumeTests(unittest.TestCase):
             for z in (1, 2): (tile_dir / f'z{z}.tif').write_bytes(b'not read during resume')
             derived = result_paths(str(results))
             raw = Path(derived['pATH_DET_RES']); raw.mkdir(parents=True)
-            ch = {'id': 'GFP', 'type': 'soma', 'model': 'yolo', 'dir_key': 'gfp_dir'}
+            # nucleus_first (always used) needs a soma and a TF channel.
+            routing = [{'id': 'GFP', 'type': 'soma', 'model': 'yolo', 'dir_key': 'gfp_dir'},
+                       {'id': 'Sox9', 'type': 'tf', 'model': 'stardist', 'dir_key': 'gfp_dir'}]
             config = {'paths': {'pATHRESULT': str(results), 'gfp_dir': str(images), 'pATHXML': None},
-                      'channels_routing': [ch], 'models': {}, 'pipeline_mode': 'pre_align',
+                      'channels_routing': routing, 'models': {}, 'pipeline_mode': 'pre_align',
                       'stitching_reference_channel': 'GFP', 'pre_align_params': {'reference_channel': 'GFP'},
-                      'stage3_n_workers': 1, 'detection_params': {'yolo': {'score_min': .5},
+                      'stage3_n_workers': 1, 'detection_params': {'yolo': {'score_min': .5}, 'stardist': {'score_min': .5},
                       'tILESIZE': 100, 'allow_grid_fallback': True, 'generate_histograms': False},
-                      'z_linker': {'soma': {'min_z_layers': 1}}, 'generate_analysis_report': True}
-            pd.DataFrame([row(1), row(2)]).to_csv(raw / f'{tile}_GFP_result.csv', index=False)
-            prepare_alignment_inputs(config, [tile], [ch], str(raw), derived['pATH_DET_PREALIGN_FILTERED'])
+                      'z_linker': {'soma': {'min_z_layers': 1}, 'tf': {'min_z_layers': 1}}, 'generate_analysis_report': True}
+            for ch in routing:
+                pd.DataFrame([row(1), row(2)]).to_csv(raw / f"{tile}_{ch['id']}_result.csv", index=False)
+            prepare_alignment_inputs(config, [tile], routing, str(raw), derived['pATH_DET_PREALIGN_FILTERED'])
             aligned = Path(derived['pATH_ALIGN_OFFSETS']); aligned.mkdir()
-            filtered = Path(derived['pATH_DET_PREALIGN_FILTERED']) / f'{tile}_GFP_result.csv'
-            accepted = aligned / filtered.name; accepted.write_bytes(filtered.read_bytes())
-            (aligned / f'{tile}_offsets.json').write_text(json.dumps({'GFP': {'dx': 0, 'dy': 0, 'dz': 0}}))
-            (aligned / '_align_done.flag').touch()
-            settings = resolve_align_settings(config, [ch]); settings['input_stage'] = 'filtered_2d_v1'
-            settings['filter_params'] = {'GFP': resolve_filter_params(config, ch)}
+            accepted = aligned / f'{tile}_GFP_result.csv'
+            # The config has no alignment switch; run_inference.py turns nucleus_first on itself.
+            settings = nucleus_align.resolve_nucleus_first(
+                {'pre_align_params': {'nucleus_first': True}}, resolve_align_settings(config, routing))
+            settings['input_stage'] = 'filtered_2d_v1'
+            settings['filter_params'] = {ch['id']: resolve_filter_params(config, ch) for ch in routing}
             save_align_settings(str(aligned), settings)
+            self.assertEqual(nucleus_align.align_tile(
+                str(tile_dir), derived['pATH_DET_PREALIGN_FILTERED'], str(aligned), routing, settings), [])
+            (aligned / '_align_done.flag').touch()
             config_path = root / 'config.json'; config_path.write_text(json.dumps(config))
             initial = accepted.stat().st_mtime_ns
             command = [sys.executable, 'scripts/run_inference.py', '--config', str(config_path)]

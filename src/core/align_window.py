@@ -1,10 +1,8 @@
-"""Stage 2.5 sampling windows.
+"""Non-blank slice range per tile.
 
-"nonblank_center": the middle of the images that are not blank.
-"soma_dense": inside the non-blank range, the `count` slices holding the most soma cells
-(max over windows of the smallest per-soma-channel cell count). TF channels such as Sox9
-fill the whole depth and pull an all-channel median away from where GFP/RFP cells are;
-tsc18 325300_342500 had 85 soma cells in its old window and 2978 in the soma-dense one.
+Stage 2.5 aligns on the whole depth; it uses these ranges only to skip tiles without
+tissue. Configs may still say sample_z_mode "nonblank_center" or "soma_dense": both give
+the same ranges.
 
 A slice counts as blank when its TIFF in any channel is smaller than ``max_bytes``
 (acquisition fills empty planes with small, highly compressible images; ERH's are
@@ -12,8 +10,6 @@ A slice counts as blank when its TIFF in any channel is smaller than ``max_bytes
 anchor tile's sorted TIFF list, the same numbering as the detection CSV ``z``.
 """
 import os
-
-import numpy as np
 
 from src.utils.io import anchor_slice_key, resolve_tile_dir
 
@@ -91,34 +87,6 @@ def tile_windows(tile_paths, anchor_root, channel_roots, count, max_bytes):
             'last_nonblank': indices[-1] if indices else None,
         }
     return out
-
-
-def soma_dense_window(soma_centres, count, first, last):
-    """(start, stop_exclusive, min_cells) of the densest soma window, or None.
-
-    soma_centres: one sequence of cell z centres (1-based slices) per soma channel.
-    The window has `count` slices inside [first, last]; with a shorter range it is the
-    whole range. Score = smallest per-channel count of cells centred in the window; ties
-    go to the window nearest the middle of the range. None when no window holds a cell
-    of every soma channel (callers keep the nonblank_center window).
-    """
-    if first is None or last is None or not soma_centres:
-        return None
-    span = last - first + 1
-    width = min(count, span)
-    starts = np.arange(first, last - width + 2)
-    counts = []
-    for centres in soma_centres:
-        z = np.sort(np.asarray(centres, dtype=float))
-        counts.append(np.searchsorted(z, starts + width, side='left')
-                      - np.searchsorted(z, starts, side='left'))
-    score = np.min(counts, axis=0)
-    if score.max() <= 0:
-        return None
-    middle = (first + last + 1 - width) / 2
-    best = max(range(len(starts)), key=lambda i: (score[i], -abs(starts[i] - middle)))
-    start = int(starts[best])
-    return start, start + width, int(score[best])
 
 
 def resolve_window_mode(config, settings):

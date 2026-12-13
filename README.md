@@ -42,17 +42,15 @@ Runs automatically validate and reuse completed checkpoints; `start_from_stage` 
 
 ## Four-channel alignment in `pre_align`
 
-The typical four-channel sample has two soma channels (`GFP`, `RFP`) and two TF channels (`Sox9`, `Olig2`). Stage 2.5 first Z-links each channel's detections within a tile, then estimates an integer `(dx, dy, dz)` shift for each channel. A positive shift is added to the filtered tile detection coordinates and to the displayed image placement. The shifts are saved per tile, so optical drift can vary across the sample.
+The typical four-channel sample has two soma channels (`GFP`, `RFP`) and two TF channels (`Sox9`, `Olig2`). Stage 2.5 first Z-links each channel's detections within a tile, then measures the shift of each channel. The method is always the same ([`src/core/nucleus_align.py`](src/core/nucleus_align.py)) and has no config switch; it needs at least one soma and one TF channel:
 
-`pre_align_params.reference_channel` is the **measurement reference** and must be an active soma channel. The non-reference soma channel is matched to it by voxel IoU. Soma-to-TF alignment is scored by nucleus containment inside soma boxes. `pre_align_params.tf_align_mode` controls how TF shifts are estimated:
+1. Align the TF channels to each other (the anchor is the stitching frame if that is a TF channel).
+2. Align the reference soma channel to the combined nuclei.
+3. Align every other soma channel to the aligned reference soma channel.
 
-| Mode | TF alignment |
-| --- | --- |
-| `chain` | Align additional TF channels to the first TF by voxel IoU, align that first TF to the reference soma by containment, then add the shifts. |
-| `direct` | Align each TF channel independently to the reference soma by containment. This avoids relying on overlap between different TF populations. |
-| `sequential_joint` | Requires active `GFP`/`RFP` soma and `Sox9`/`Olig2` TF channels, with `GFP` as the measurement reference. Match RFP to GFP first. Evaluate Sox9 against the combined GFP/RFP somata while preserving a better full-data GFP estimate. Evaluate Olig2 using soma, nearest-cell, and Sox9-derived candidates, then select the shift using joint evidence. Previously solved channel shifts stay fixed. |
+The xy shift may change with depth, measured in depth bands over the whole tile, which corrects tiles tilted between channels; dz is one integer per channel. A channel that cannot be measured in a tile gets the median shift of the sample. `<tile>_offsets.json` holds one `dx/dy/dz` per channel (the shift at the tile's median depth) and the full `z_profile` used for the aligned CSVs.
 
-The implementation is in [`src/core/point_cloud_aligner.py`](src/core/point_cloud_aligner.py). `3_2d_aligned/<tile>_measured_offsets.json` records the shifts in the measurement frame. The per-exposure aligned CSVs and `<tile>_offsets.json` in that directory use the **final frame** selected by `stitching_reference_channel`.
+`pre_align_params.reference_channel` is the **measurement reference** and must be an active soma channel. `3_2d_aligned/<tile>_measured_offsets.json` records the measurement. The per-exposure aligned CSVs and `<tile>_offsets.json` use the **final frame** selected by `stitching_reference_channel`.
 
 These two references may differ. If the measured raw-to-reference shift for channel `c` is `t_c` and the chosen final frame is `f`, the written shift is:
 
@@ -382,7 +380,8 @@ Tables are saved before plotting so they remain available if matplotlib fails.
 ## Code map
 
 - [`scripts/run_inference.py`](scripts/run_inference.py): pipeline orchestration, checkpoints, and global frame selection.
-- [`src/core/point_cloud_aligner.py`](src/core/point_cloud_aligner.py): per-tile pre-alignment and four-channel shift modes.
+- [`src/core/nucleus_align.py`](src/core/nucleus_align.py): per-tile channel alignment (Stage 2.5).
+- [`src/core/point_cloud_aligner.py`](src/core/point_cloud_aligner.py): alignment settings, frame checks and the containment search shared with Stage 2.9 and QC.
 - [`src/core/solve_tile_positions.py`](src/core/solve_tile_positions.py): detection-based seam measurement and global tile position solving.
 - [`src/core/stitch_raw_tiles.py`](src/core/stitch_raw_tiles.py): optional raw-image mosaics on a shared channel canvas.
 - [`src/core/align_stitched_channels.py`](src/core/align_stitched_channels.py): align previously stitched channel images.

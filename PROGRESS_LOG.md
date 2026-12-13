@@ -2948,3 +2948,85 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 | 2 卡 × 12 | 62 min | 27%（范围 25–29%） | 14 核 |
 
   假设 GPU 利用率随进程数线性增加（每进程约 3.8%），进程之间不互相拖慢。跑完用监测 CSV 核对。
+
+### 2026-12-12 NKX/FW_66T4 检测完成（1 卡 × 24 进程实测）
+
+- `submit_split.sh FW_66T4`：检测 2745092（gpu48）COMPLETED，24/24 tile，49 min 43 s；后处理 2745093 以 afterok 排队。
+- 监测 CSV（`scripts/logs/monitor_EGFR_66T4_2745092.csv`，99 个采样）与估算对比：
+
+| 指标 | 估算 | 实测 |
+|---|---|---|
+| 时长 | 62 min | 50 min |
+| GPU 平均利用率 | 54% | 62%（22 个 tile 同时跑时 5 分钟平均最高 95%） |
+| 显存峰值 | ~38 GB | 33.0 GiB（33831 MiB） |
+| 平均 CPU | 14 核 | 12.5 核（Slurm 效率 51.9%） |
+| 进程内存（anon）峰值 | ~96 GB | 77 GB（加页缓存到 180G 上限，没有 OOM） |
+
+- 1 卡 × 24 进程可行，没有显存不足；峰值时 GPU 接近跑满。
+- 后处理 2745093（c022n01，8 核 / 120G）COMPLETED，2 h 36 min 48 s，CPU 效率 42.7%，没有 OOM。拼接图 `stitched_imgs/66T4_RFP_xy4x.tif`（5.9 GB）。
+- 样本 QC 总评 WARN：对齐 bad 4/22、insufficient 5；接缝重复 Sox9 1.15%（最大 11%）、Olig2 0.73%（最大 5%），GFP/RFP ≤ 0.01%。
+  bad tile 都是 TF 通道 y 方向 4.7–8.2 px：294400_309100 [Olig2 +8.2]、271800_297800 [Sox9 −5.2]、260500_297800 [Sox9 +4.8]、249100_309100 [Olig2/Sox9 +4.7]。还没看原图。
+
+### 2026-12-13 去掉 YOLO 窄 patch（tile 右/下边缘多检）+ 16 个 TSC 样本重新提交
+
+- 原因：2048 px tile（patch 512、步长 384）多切了一个起点 1920、只有 128 px 宽的 patch，YOLO 在上面检出过多细胞。
+  `src/core/patch_grid.py` 修正窗口（worker 已改用）；`src/core/narrow_patch_fix.py` 用已存的候选框重做 NMS，不用 GPU。
+- 提交前核对（只读）：
+  - FF8、FW11、tsc11 各抽 2 个 tile：原候选框重做 NMS 能还原已存结果；`test_narrow_patch_fix`（8 个）和 `test_checkpoint_code_lists`（5 个）通过。
+  - 全部 tile 的 x/y 位置剖面（每 128 px 一格，除以中位数），最后一格（1920–2048）修正前→后：
+    FW11 RFP x 5.41→1.16、y 4.43→1.34；FW11 GFP x 4.33→1.23、y 3.86→1.32；FF8 RFP x 2.41→1.33、y 1.90→1.04。
+    修正后和 tile 内部 patch 重叠带（约 1.2–1.5）相当。
+- TSC 数据已移到 `TSC/imgs/`，16 个 config 的路径改到新位置（备份 `*.before_imgs_move.json`），其他设置没变；
+  冻结的 XML 与现有 Stage 3 manifest 记录的 sha256 一致。
+- 提交（compute_partners / scavenger）：每个样本先跑 `scripts/narrow_patch_fix_cpu.slurm`（8 核 / 64G），
+  afterok 后跑 `scripts/tsc/rerun_nucleus_first_cpu.slurm`（4 核 / 80G）。旧结果归档到各样本 `old_results_before_narrow_patch_fix/`。
+  修正作业号 2768975–2769005（奇数），重跑为对应的下一个偶数：FF8 2768976、FW2 …78、FF6 …80、FF9 …82、FF11 …84、FF19 …86、
+  FW6 …88、FW7 …90、FW8 …92、FW11 …94、TSC8 …96、TSC10 …98、tsc11 2769000、tsc12q 2769002、tsc12t 2769004、tsc18 2769006。
+- 跑完后还要做：重新归区 → 重跑 TSC 统计（2026-12-12 的统计用的是修正前的检测）；EGFR/WT 样本同样受影响，还没修。
+
+### 2026-12-13 NKX/FW_66T7 配置、slurm 和提交
+
+- 样本 `X:\Fengyi\EGFR\NKX\FW_66T7`：12-13 00:18 采集完。4 通道各 24 tile × 601 层，文件名逐一对应；tile 252800_299800 全是补齐图，有图 23 个 tile、每通道 10558 层。
+- 新建 `config/EGFR/NKX/config_EGFR_FW_66T7.json`（复制自 FW_66T4；`pATHRESULT` = `detection_results_20261213`，`output_name` = `66T7`，其他参数不变）
+  和 `scripts/egfr/inference_FW_66T7_{gpu,cpu}.slurm`。
+- 检测段：1×L40S × 24 进程、24 核、180G、`--exclude=gpu18`，同 66T4（实测 50 min、显存峰值 33 GiB）。后处理段：8 核 / 120G。
+- 检测用的是修正后的 patch 窗口（`patch_grid.py`），66T4 / 66Tail 还是修正前的，三者比较前要先修那两个。
+
+### 2026-12-13（续）窄 patch 修正作业改 1 核；20 个 EGFR/WT 样本排在 TSC 之后重跑
+
+- 修正作业几乎都在等 `/rsstu` 读图：8 核时平均只用约 0.2 核（效率约 2.5%）。`scripts/narrow_patch_fix_cpu.slurm` 改为 1 核 / 32G，
+  读图进程数由 `WORKERS` 控制（默认 8）。改后约 0.28 核，速度不降反升。
+  正在跑的 16 个 TSC 修正作业已取消并换成新版（2769127–2769146，从已完成的 tile 续跑），重跑作业号不变（2768976–2769006 偶数）。
+- 重跑作业（4 核）上次实测平均 1.7–2.0 核（约 45%），保持 4 核；进程内存峰值 25–57 GB（TSC 过滤后 CSV 约 6–7 GB）。
+- EGFR：20 个已检测样本（含 WT 对照）都是旧窗口检出的。`prepare_nucleus_first.py` 新增 `--keep-results`（只改 config，旧结果由
+  narrow_patch_fix 归档），并允许没有开启 `direct_stitching` 的 config（DT47、batch4）。20 个 config 已切到 nucleus_first、
+  冻结 tile 位置（XML 都与现有 Stage 3 一致），备份为 `*.before_nucleus_first.json`。
+- 作业（compute_partners / scavenger）：16 个 TSC 重跑全部结束（afterany）后开始。修正 2769240–2769278（偶数，1 核，WORKERS=12），
+  重跑为下一个奇数 2769241–2769279（4 核；120G，batch4 两个样本 200G）。顺序：batch4_sample4、sample5、DT47、ET10、ETail、t10、t4、t70、
+  FF_28T1、FF_28T4、FW_28RH、FF_74T10、FF_74T1、FF_H10T4、FW_74T7、FW_H10T7、FW_66T4、WT_66Tail、WT_ERH、WT_ET1。
+- 旧结果归档到各样本 `old_results_before_narrow_patch_fix/`。NKX/FW_66T7 还没检测，不在其中；它的检测会直接用修正后的窗口，但 config 还没开 nucleus_first。
+- 预检（只读，作业 2769150）：重做 NMS 能否还原、TF 对比度表是否仍有效、图像能否找到。
+
+### 2026-12-13（续）nucleus_first 不再是 config 选项，一律使用
+
+- 用户要求：不再给新对齐方式设置 config。`scripts/run_inference.py` 新增 `always_nucleus_first`：`pre_align` 模式一律用 nucleus_first 对齐
+  和 Stage 4 核整体匹配，config 里写什么都不影响。需要至少一个 soma 和一个 TF 通道，否则直接报错。
+- 36 个 TSC/EGFR config 删掉了 `nucleus_first`、`nucleus_unit_match` 两行（其他内容不变）。EGFR FW_66T7 等新样本自动用新对齐。
+- `src/core/refilter_align.py` 单独运行旧对齐的入口已停用，只能配合 `--filter-only` / `--dry-run`；`scripts/align_t70.sh` 因此不能再用。
+- `scripts/tsc/prepare_nucleus_first.py` 现在只冻结 tile 位置、归档旧结果。
+- 没有改 `src/core/nucleus_align.py`：每个 tile 的对齐 checkpoint 记录它的哈希，TSC 重跑正在进行。改动时没有样本进入 Stage 4，不会多跑共定位。
+- 测试：`test_nucleus_align`（加 1 项）、`test_automatic_resume`（端到端用例加 Sox9 通道，9 项）等 8 个相关测试文件通过。
+- 注意：新样本会先做 nucleus_first 对齐，再做 Stage 2.9 tile 位置求解。之前的 nucleus_first 样本都用冻结的位置，这个组合还没实际跑过，
+  FW_66T7 会是第一个，跑完要看接缝 QC。
+- `submit_split.sh FW_66T7`：检测 2770167（gpu23）→ 后处理 2770168（afterok）。监测 CSV：`scripts/logs/monitor_EGFR_66T7_2770167.csv`。
+
+### 2026-12-13（续）删除旧对齐代码
+
+- 删掉 `point_cloud_aligner.py` 里的旧单平移对齐（chain / direct / sequential_joint：`align_tile`、`compute_*_shifts`、`find_shift*`、
+  `tile_alignment_done` 等），`align_window.soma_dense_window`，以及 `refilter_align.py`、`test_three_ref_alignment.py`、
+  `check_containment_equivalence.py` 和对应的测试、文档。`scripts/align_t70.sh`（不在 git 里）移到 `unused/`。
+- 保留：对齐 QC 和 Stage 2.9 共用的函数（体素化、包含度搜索、`apply_shift_to_csv`、坐标系检查、`resolve_align_settings`）。
+  `SOLVE_CODE` 哈希没变（2e24d22e…），已求解的 tile 位置仍有效。config 里的 `tf_align_mode`、`sample_z_*` 不再影响对齐，但仍会被读取和校验。
+- 验证：全套测试前后失败项相同（5 个原有失败）；FW11 两个 tile 用新代码重做对齐，4 个通道的 CSV 和 offsets 与正式结果完全一致。
+- 影响：对齐 QC 的哈希包含整个 `point_cloud_aligner.py`，续跑替换前做过 QC 的样本会重做对齐 QC；Stage 4 哈希 `run_inference.py`，
+  替换前已完成 Stage 4 的样本续跑时会重跑共定位。还没用 nucleus_first 重跑的旧结果不能续跑，要先归档。
