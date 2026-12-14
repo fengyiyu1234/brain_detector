@@ -100,7 +100,7 @@ class ReviewSettingsDialog(QDialog):
 def _open_tile_viewer(
     tile_path: str, z_start: int, z_count: int, channel_ids: list[str],
     channels: list[dict], paths: dict, anchor_dir: str, align_dir: str,
-    pipeline_mode: str, filtered_dir: str,
+    filtered_dir: str,
 ) -> None:
     tile_name = os.path.basename(tile_path)
     total_z = _tiff_count(tile_path)
@@ -108,7 +108,7 @@ def _open_tile_viewer(
     if z_range[0] >= z_range[1]:
         print(f"[skip] {tile_name}: requested Z range is outside its image stack.")
         return
-    offsets = load_offsets(align_dir, tile_name) if pipeline_mode == "pre_align" else {}
+    offsets = load_offsets(align_dir, tile_name)
     viewer = napari.Viewer(title=f"Filtered-result QC — {tile_name} — z {z_range[0]}:{z_range[1]}")
     canvas_shape = None
 
@@ -118,7 +118,7 @@ def _open_tile_viewer(
             continue
         channel_root = os.path.abspath(paths[channel["dir_key"]])
         image_dir = resolve_tile_dir(channel_root, os.path.relpath(tile_path, anchor_dir))
-        offset = offsets.get(channel_id, {}) if pipeline_mode == "pre_align" else {}
+        offset = offsets.get(channel_id, {})
         shift = (offset.get("dx", 0), offset.get("dy", 0), offset.get("dz", 0))
         volume, contrast = load_frame_volume(image_dir, z_range, shift=shift)
         if volume is None:
@@ -142,7 +142,7 @@ def _open_tile_viewer(
             )
         else:
             print(f"[info] no filtered boxes loaded: {csv_path}")
-        if pipeline_mode == "pre_align" and any(shift):
+        if any(shift):
             print(f"[{tile_name}][{channel_id}] image shifted dx={shift[0]}, dy={shift[1]}, dz={shift[2]}.")
 
     if canvas_shape is None:
@@ -161,7 +161,6 @@ def main() -> int:
     base_result = paths["pATHRESULT"]
     filtered_dir = os.path.abspath(args.filtered_dir) if args.filtered_dir else None
     align_dir = os.path.join(base_result, "3_2d_aligned")
-    pipeline_mode = config.get("pipeline_mode", "post_align")
     anchor_dir = os.path.abspath(paths[channels[0]["dir_key"]])
     _, tile_paths = listTile(anchor_dir)
     if not tile_paths:
@@ -180,7 +179,7 @@ def main() -> int:
     for tile_path, _ in selected_tiles:
         _open_tile_viewer(
             tile_path, z_start, z_count, channel_ids, channels, paths, anchor_dir,
-            align_dir, pipeline_mode, filtered_dir,
+            align_dir, filtered_dir,
         )
     print(f"Read-only review loaded from filtered directory: {filtered_dir}")
     napari.run()

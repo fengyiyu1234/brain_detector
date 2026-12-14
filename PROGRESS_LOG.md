@@ -3030,3 +3030,25 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 - 验证：全套测试前后失败项相同（5 个原有失败）；FW11 两个 tile 用新代码重做对齐，4 个通道的 CSV 和 offsets 与正式结果完全一致。
 - 影响：对齐 QC 的哈希包含整个 `point_cloud_aligner.py`，续跑替换前做过 QC 的样本会重做对齐 QC；Stage 4 哈希 `run_inference.py`，
   替换前已完成 Stage 4 的样本续跑时会重跑共定位。还没用 nucleus_first 重跑的旧结果不能续跑，要先归档。
+
+### 2026-12-13（续）清理 TSC config 备份
+
+- 删除 `config/TSC`、`config/TSC2` 下 32 个备份（`*.before_imgs_move.json`、`*.before_nucleus_first.json`），每个样本只留当前的
+  `config_<样本>.json`（共 16 个，内容没动）。前面条目里提到的这些 TSC 备份已不存在。EGFR 的 20 个备份没动。
+
+### 2026-12-14 窄 patch 修正后的重跑全部完成；合并代码清理
+
+- 37 个样本（16 TSC、21 EGFR/WT）的后处理全部 COMPLETED、exit 0，共定位已写出。QC 没有 FAIL；WARN：TSC 12/16，EGFR 18/21。
+- FW_66T7：后处理 2770168 从 `compute` 改到 `compute_partners` / scavenger 后立即开始，2 h 39 min。QC 总评 PASS：
+  对齐 bad 0/23（insufficient 7），接缝一致性 36/36 正常（残差最大 x 1.8 / y 2.5 px / z 0.5），接缝重复 Sox9 1.11%、Olig2 0.68%。
+  这是第一个 nucleus_first + Stage 2.9 重新求解的样本，组合可用。
+- Sox9 SNR 过滤饱和层比例高：batch4_sample5 51.1%、batch4_sample4 27.7%、DT47 18.5%、tsc12q 16.6%。还没看原图。
+- TSC 重新归区（`DeMBA_P5_narrow_patch_fix`）和主统计（`X:/Fengyi/TSC/stats/1213_01_tsc_ctx/`）由 PC 会话完成；HPC 上独立重算，
+  归区（除舍入外）和 704 项检验都一致。astro 数量 1.81 → 1.91 倍（p_adj 0.006），占比、密度仍不显著；
+  3 通道 Sox9− glia RFP 密度不再过校正（p_adj 0.017 → 0.053）。1212_02–06 还是修正前的数据，没有重跑。
+- `TSC/registration_mask/TSC18/TSC18_guide.reposition.json` 的 `labels_path` 仍是搬家前的路径，没有改。
+- 代码清理（原 worktree `brain_detector_cleanup`）合并到主目录：删掉 `pipeline_mode`（post_align 分支）、`ENABLE_Z_LINKER`、
+  `stage3_n_workers`、`device`、`generate_histograms`、`cross_tile_iomin_thresh`、`gmm_p_thresh`、Stage 3/4 的 `containment_z_pad`，
+  以及 `refilter_detections.py`、`vis_stitched.py`、`geometry.py` 和 scikit-learn 依赖。37 个 config 同步删掉这些键，其他值不变。
+- 验证：全套测试合并前后失败项相同（4 个原有失败）；37 个 config 都能加载。
+- 影响：`stitcher.py`、`run_inference.py` 变了，已完成样本续跑时会重跑共定位。tile 位置不失效（`SOLVE_CODE_EQUIVALENT`）。

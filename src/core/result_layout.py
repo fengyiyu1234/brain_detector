@@ -21,7 +21,6 @@ DIRECTORIES = {
 def result_paths(base: str) -> dict[str, str]:
     paths = {key: os.path.join(base, name) for key, name in DIRECTORIES.items()}
     paths["pATH_CENTROIDS"] = os.path.join(paths["pATH_COLOCALIZATION"], "cell_centroids")
-    paths["pATH_HISTOGRAMS"] = os.path.join(paths["pATH_DET_RES"], "histograms")
     paths["pATH_TILE_POSITIONS"] = os.path.join(paths["pATH_GLOBAL_2D"], "tile_positions")
     return paths
 
@@ -71,7 +70,6 @@ def migrate_result_layout(base: str) -> None:
         ("2_global_2d_raw", "5_2d_global"),
         ("3_channel_3d", "6_3d_global"),
         ("4_colocalization", "7_colocalization"),
-        ("1_tile_2d_histograms", os.path.join("1_2d_raw", "histograms")),
         (os.path.join("5_analysis_report", "tile_positions"),
          os.path.join("5_2d_global", "tile_positions")),
         (os.path.join("5_analysis_report", "cell_centroids"),

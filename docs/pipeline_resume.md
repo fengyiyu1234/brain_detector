@@ -6,7 +6,7 @@ Run the same command for new and interrupted samples:
 python -u scripts/run_inference.py --config config/EGFR/2/config_EGFR_t70.json
 ```
 
-`start_from_stage` is removed from the sample configs. The entry point discovers
+The entry point discovers
 expected tiles from image folders, checks completed artifacts, and computes missing
 work. If the image root is unavailable it can discover already recorded raw tiles;
 this fallback cannot discover tiles which never produced a CSV. Image-dependent
@@ -17,10 +17,10 @@ stages still require their image folders. `stop_after_step` selects a named boun
 
 ## Inputs and storage
 
-For `pre_align`, ordinary channels go from `1_2d_raw` to `2_2d_filtered` to
+Ordinary channels go from `1_2d_raw` to `2_2d_filtered` to
 `3_2d_aligned`, then directly into global stitching. They no longer create duplicate
 CSVs in `4_2d_filtered`. Double-exposure channels use `3_2d_aligned_fusion` followed
-by final filtering in `4_2d_filtered`. Post-align channels still use `4_2d_filtered`.
+by final filtering in `4_2d_filtered`.
 Mixed-exposure runs route each channel independently. Saved-result viewers and QC
 use the same routing; old directories are not deleted.
 

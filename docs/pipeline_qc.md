@@ -33,7 +33,7 @@ relational_checks=false 可以关闭 ID 关联，但报告会明确标记未检�
 | 项目 | 实现内容 | 限制 |
 |---|---|---|
 | detection | tile/channel 输出、数值、框、score、Z 分布；输入 manifest 的处理状态、行数、大小 | manifest 缺失时不能证明原始图像完整 |
-| filtering | 原始 = 保留 + 删除的计数及 ID 分区、过滤原因、保留率 | post_align 的双曝光融合另有输入语义，会明确跳过该项 |
+| filtering | 原始 = 保留 + 删除的计数及 ID 分区、过滤原因、保留率 | 只检查对齐前的过滤（2_2d_filtered） |
 | alignment | 活跃通道偏移存在、有限；最终坐标系通道零偏移 | 不重新评估配准精度，保留 validate_align_shifts.py 的独立入口 |
 | geometry | XML 画布、tile 清单；成功接缝图连通性、各通道成功率、已有拟合残差 | 拟合残差不是 held-out 精度；不重新求解 |
 | global | 框和坐标、去重原因；最终 tile 输入按共同 Z 范围裁剪后，与保留/去重 ID 的分区及 winner 关系 | 不重新测量接缝，也不搜索所有残余重复框 |

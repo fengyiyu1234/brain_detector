@@ -445,7 +445,7 @@ def _channel_paths(ch, src_dirs, derived, config):
     return {'src_dir': src_dirs[ch['id']] if isinstance(src_dirs, dict) else src_dirs,
             'global_2d': derived['pATH_GLOBAL_2D'], 'channel_3d': derived['pATH_CHANNEL_3D'],
             'image_root': image_root,
-            'align_dir': derived.get('pATH_ALIGN_OFFSETS') if config.get('pipeline_mode') == 'pre_align' else None}
+            'align_dir': derived.get('pATH_ALIGN_OFFSETS')}
 
 
 def _signature(routing, derived, geom, options):

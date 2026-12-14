@@ -23,19 +23,17 @@ def row(z=1):
 class AutomaticResumeTests(unittest.TestCase):
     def test_mixed_channels_route_without_copies(self):
         derived = result_paths('sample')
-        config = {'pipeline_mode':'pre_align', 'channels_routing':[
+        config = {'channels_routing':[
             {'id':'GFP'}, {'id':'RFP','double_exposure':True}]}
         sources = channel_sources(config,derived)
         self.assertEqual(sources['GFP'], derived['pATH_ALIGN_OFFSETS'])
         self.assertEqual(sources['RFP'], derived['pATH_DET_FILTERED'])
-        config['pipeline_mode']='post_align'
-        self.assertEqual(set(channel_sources(config,derived).values()), {derived['pATH_DET_FILTERED']})
 
     def test_missing_snapshot_bootstrap_retains_unknown_origin(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); (root/'1_2d_raw').mkdir()
             (root/'1_2d_raw/tile_GFP_result.csv').write_text('z\n1\n')
-            current={'paths':{'pATHRESULT':tmp}, 'pipeline_mode':'pre_align'}
+            current={'paths':{'pATHRESULT':tmp}}
             old=resume_config(tmp,current,'current.json')
             self.assertFalse(old['resume_bootstrap']['raw_origin_verified'])
             self.assertTrue((root/'resume_bootstrap_config.json').is_file())
@@ -51,6 +49,12 @@ class AutomaticResumeTests(unittest.TestCase):
         self.assertEqual(raw_detection_settings(old),raw_detection_settings(new))
         new['detection_params']['yolo']['conf_thresh']=.5
         self.assertNotEqual(raw_detection_settings(old),raw_detection_settings(new))
+
+    def test_removed_settings_in_old_runs_do_not_block_resume(self):
+        old={'detection_params':{'yolo':{'conf_thresh':.2},'generate_histograms':False,
+                                 'cross_tile_iomin_thresh':.5}}
+        new={'detection_params':{'yolo':{'conf_thresh':.2}}}
+        self.assertEqual(raw_detection_settings(old),raw_detection_settings(new))
 
     def test_legacy_filter_other_channel_settings_do_not_rewrite_csv(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -140,10 +144,10 @@ class PipelineEntryResumeTests(unittest.TestCase):
             routing = [{'id': 'GFP', 'type': 'soma', 'model': 'yolo', 'dir_key': 'gfp_dir'},
                        {'id': 'Sox9', 'type': 'tf', 'model': 'stardist', 'dir_key': 'gfp_dir'}]
             config = {'paths': {'pATHRESULT': str(results), 'gfp_dir': str(images), 'pATHXML': None},
-                      'channels_routing': routing, 'models': {}, 'pipeline_mode': 'pre_align',
+                      'channels_routing': routing, 'models': {},
                       'stitching_reference_channel': 'GFP', 'pre_align_params': {'reference_channel': 'GFP'},
-                      'stage3_n_workers': 1, 'detection_params': {'yolo': {'score_min': .5}, 'stardist': {'score_min': .5},
-                      'tILESIZE': 100, 'allow_grid_fallback': True, 'generate_histograms': False},
+                      'detection_params': {'yolo': {'score_min': .5}, 'stardist': {'score_min': .5},
+                      'tILESIZE': 100, 'allow_grid_fallback': True},
                       'z_linker': {'soma': {'min_z_layers': 1}, 'tf': {'min_z_layers': 1}}, 'generate_analysis_report': True}
             for ch in routing:
                 pd.DataFrame([row(1), row(2)]).to_csv(raw / f"{tile}_{ch['id']}_result.csv", index=False)

@@ -27,7 +27,7 @@ def _config(root, n_slices=6, blank=(1,)):
                 tifffile.imwrite(folder / f'100_200_{z:03d}.tif',
                                  np.random.default_rng(z).integers(0, 4000, (64, 64), dtype=np.uint16))
         paths[key] = str(Path(root) / 'img' / ch)
-    return {'pipeline_mode': 'pre_align', 'paths': paths,
+    return {'paths': paths,
             'channels_routing': [{'id': 'RFP', 'type': 'soma', 'dir_key': 'rfp_dir'},
                                  {'id': 'Sox9', 'type': 'tf', 'dir_key': 'sox9_dir'}],
             'detection_params': {'tILESIZE': 64},

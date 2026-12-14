@@ -5,7 +5,7 @@ from src.core.pipeline_steps import STEPS, resolve_stop_step, stop_after
 
 class PipelineStepsTests(unittest.TestCase):
     def config(self):
-        return {'pipeline_mode':'pre_align', 'channels_routing':[{'id':'GFP','double_exposure':True}],
+        return {'channels_routing':[{'id':'GFP','double_exposure':True}],
                 'tile_position_params':{'enabled':True},'direct_stitching':{'enabled':True},
                 'qc':{'alignment':{'enabled':True}}}
 
@@ -23,7 +23,7 @@ class PipelineStepsTests(unittest.TestCase):
     def test_invalid_disabled_and_removed_options(self):
         for value in (True,False,0,'typo','2.7'):
             with self.assertRaises(ValueError):resolve_stop_step({'stop_after_step':value})
-        for step in ('alignment','alignment_qc','fusion','tile_positions','image_stitching'):
+        for step in ('alignment_qc','fusion','tile_positions','image_stitching'):
             with self.assertRaisesRegex(ValueError,'disabled'):
                 resolve_stop_step({'stop_after_step':step})
         for key in ('stop_after_detection','stop_before_stitching'):

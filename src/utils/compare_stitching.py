@@ -648,10 +648,7 @@ def main():
     out_dir = args.out_dir or (os.path.join(results_dir, '5_2d_global', 'stitch_compare')
                                if results_dir else os.path.join(sample_dir, 'stitch_compare'))
     os.makedirs(out_dir, exist_ok=True)
-    default_csv_dir = ('2_2d_filtered'
-                       if config.get('pipeline_mode') == 'pre_align'
-                       else '4_2d_filtered')
-    det_dir = args.det_dir or (os.path.join(results_dir, default_csv_dir) if results_dir else None)
+    det_dir = args.det_dir or (os.path.join(results_dir, '2_2d_filtered') if results_dir else None)
     offsets = load_offsets(os.path.join(results_dir, '3_2d_aligned') if results_dir else None)
 
     warns = []

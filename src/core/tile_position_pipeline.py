@@ -63,6 +63,10 @@ SOLVE_CODE_EQUIVALENT = {
     # stopped on those, so no finished sample is affected.
     '2c4c0ec0ab9e7992eb4534859b18730e7ada248ef8530c63e11e8893af8d1290':
         '2e24d22e3c87be2791add973696a0eaee2a7a0aa0f46d7cdc838d794e5467836',
+    # 2026-12-13: --det-dir always defaults to 2_2d_filtered (pipeline_mode removed). The
+    # pipeline passes --det-dir, so its positions do not change.
+    'c68cfa8844e35e8cb90f753dcdefd41813ba8a70448d4233115e4970f08dc0c4':
+        '2e24d22e3c87be2791add973696a0eaee2a7a0aa0f46d7cdc838d794e5467836',
 }
 
 

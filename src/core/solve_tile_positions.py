@@ -816,7 +816,7 @@ def parse_args():
     ap.add_argument('--sample', required=True, help='样本根目录（或直接给 detection_results/）')
     ap.add_argument('--config', default=None, help='默认 <results_dir>/runtime_config.json')
     ap.add_argument('--det-dir', default=None,
-                    help='Filtered, unaligned tile CSVs in pre_align; defaults to 2_2d_filtered')
+                    help='Filtered, unaligned tile CSVs; defaults to 2_2d_filtered')
     ap.add_argument('--out-dir', default=None,
                     help='默认 <results_dir>/5_2d_global/tile_positions')
     ap.add_argument('--channels', default=None, help='逗号分隔；默认 config 里所有 active 通道')
@@ -924,10 +924,7 @@ def main():
     if frame not in channels:
         raise SystemExit(f"❌ 坐标系通道 {frame} 不在 --channels {channels} 里")
 
-    default_csv_dir = ('2_2d_filtered'
-                       if config.get('pipeline_mode') == 'pre_align'
-                       else '4_2d_filtered')
-    det_dir = args.det_dir or os.path.join(results_dir, default_csv_dir)
+    det_dir = args.det_dir or os.path.join(results_dir, '2_2d_filtered')
     if not os.path.isdir(det_dir):
         raise FileNotFoundError(
             f"Filtered tile CSV directory does not exist: {det_dir}. "

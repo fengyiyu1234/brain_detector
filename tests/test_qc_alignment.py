@@ -19,7 +19,7 @@ from src.qc.common import save_json
 def synthetic_sample(root):
     routing = [{'id':cid, 'type':kind, 'dir_key':cid} for cid,kind in
                [('GFP','soma'),('RFP','soma'),('Sox9','tf'),('Olig2','tf')]]
-    config = dict(pipeline_mode='pre_align', channels_routing=routing,
+    config = dict(channels_routing=routing,
         paths={cid:str(root/cid) for cid in ['GFP','RFP','Sox9','Olig2']},
         pre_align_params={'reference_channel':'GFP', 'sample_z_start_slice':20, 'sample_z_count':4},
         detection_params={'tILESIZE':64, 'xy_resolution_um':.65, 'z_resolution_um':8})
@@ -85,11 +85,11 @@ class AlignmentQCTests(unittest.TestCase):
         with patch('src.qc.alignment.run',side_effect=AssertionError('must not run')):
             self.assertEqual(run_alignment_stage({},'unused',[])['status'],'disabled')
         with tempfile.TemporaryDirectory() as tmp:
-            cfg={'pipeline_mode':'post_align','qc':{'alignment':{'enabled':True}}}
-            self.assertEqual(run_alignment_stage(cfg,tmp,[])['status'],'failed')
+            cfg={'qc':{'alignment':{'enabled':True}}}
+            self.assertEqual(run_alignment_stage(cfg,tmp,['t0'])['status'],'failed')
             cfg['qc']['alignment']['fail_on_error']=True
-            with self.assertRaisesRegex(ValueError,'pre_align'):
-                run_alignment_stage(cfg,tmp,[])
+            with self.assertRaises(Exception):
+                run_alignment_stage(cfg,tmp,['t0'])
 
     def test_no_tissue_tiles_are_skipped(self):
         with tempfile.TemporaryDirectory() as tmp:

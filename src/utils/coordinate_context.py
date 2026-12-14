@@ -64,7 +64,6 @@ class CoordinateContext:
     runtime: dict
     paths: dict
     routing: list[dict]
-    pipeline_mode: str
     frame_channel: str
     frame_xml: str
     xml_dir: str
@@ -202,7 +201,6 @@ class CoordinateContext:
         return cls(
             result_dir=result_dir, runtime_path=os.path.abspath(config_path), runtime=config,
             paths=dict(paths), routing=routing,
-            pipeline_mode=str(config.get("pipeline_mode", "pre_align")),
             frame_channel=frame_channel, frame_xml=frame_xml, xml_dir=xml_dir,
             tile_size=int((config.get("detection_params") or {}).get("tILESIZE", 2048)),
             frame_positions=normalize(raw_frame, frame_xml),
@@ -247,9 +245,7 @@ class CoordinateContext:
     def offsets_for_tile(self, tile_name: str) -> dict:
         path = os.path.join(self.result_dir, "3_2d_aligned", f"{tile_name}_offsets.json")
         if not os.path.isfile(path):
-            if self.pipeline_mode == "pre_align":
-                raise CoordinateContextError(f"Missing pre_align offsets for tile '{tile_name}': '{path}'")
-            return {}
+            raise CoordinateContextError(f"Missing alignment offsets for tile '{tile_name}': '{path}'")
         try:
             with open(path, encoding="utf-8") as handle:
                 offsets = json.load(handle)
@@ -310,25 +306,3 @@ class CoordinateContext:
                                 offsets: dict) -> tuple[float, float, int]:
         q = self.channel_image_residual(tile_name, channel, offsets)
         return x + q[0], y + q[1], int(z) + q[2]
-
-    def print_provenance(self, tile_name: str, offsets: dict) -> None:
-        frame = self.position(tile_name)
-        print("=== Coordinate context ===")
-        print(f"  config: {self.runtime_path}")
-        print(f"  pipeline_mode={self.pipeline_mode}, final_frame={self.frame_channel}")
-        print(f"  frame XML: {self.frame_xml}")
-        print(f"  per-channel XML directory: {self.xml_dir}")
-        print(f"  {self.frame_channel} P_O({tile_name})=({frame.x}, {frame.y}, {frame.z})")
-        for ch in self.routing:
-            channel = ch["id"]
-            own = self.position(tile_name, channel)
-            shift = offsets.get(channel, {"dx": 0, "dy": 0, "dz": 0})
-            residual = self.channel_residual(tile_name, channel, offsets) if channel in offsets else None
-            image_q = self.channel_image_residual(tile_name, channel, offsets) if channel in offsets else None
-            delta = (own.x - frame.x, own.y - frame.y, own.z - frame.z)
-            print(
-                f"  {channel}: P_c-P_O={delta}, "
-                f"s=({shift['dx']}, {shift['dy']}, {shift['dz']}), "
-                f"q_common={residual}, q_image={image_q}")
-        print("==========================")
-

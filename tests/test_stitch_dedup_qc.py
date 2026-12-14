@@ -64,7 +64,7 @@ class StitchDedupQcTest(unittest.TestCase):
                            n_dup=600, snr=30, iou=0.5, outlier=False, nom_dx=0, nom_dy=0, nom_dz=0,
                            meas_dx=0, meas_dy=0, meas_dz=0, dx=0.0, dy=0.0, dz=0, source='own')]).to_csv(
             geom['seam_offsets_csv'], index=False)
-        config = {'pipeline_mode': 'pre_align', 'paths': {'olig2_dir': images},
+        config = {'paths': {'olig2_dir': images},
                   'qc': {'stitch_dedup': {'workers': 1}}}
         routing = [{'id': 'Olig2', 'type': 'tf', 'dir_key': 'olig2_dir'}]
         return config, geom, routing, d

@@ -22,7 +22,7 @@ def table(path, rows, fields):
 def fixture(root):
     channel = "SomaX"
     config = {"channels_routing": [{"id": channel, "type": "soma", "model": "yolo", "dir_key": "image_dir"}],
-              "paths": {"image_dir": str(root / "images")}, "pipeline_mode": "pre_align",
+              "paths": {"image_dir": str(root / "images")},
               "stitching_reference_channel": channel, "pre_align_params": {"reference_channel": channel},
               "detection_params": {"tILESIZE": 100, "xy_resolution_um": .5, "z_resolution_um": 8},
               "z_linker": {"soma": {"min_z_layers": 1, "max_cell_z_span": 5}},
@@ -244,20 +244,6 @@ class AdditionalQCTest(unittest.TestCase):
                 report=PipelineQC(sample,{"relational_checks":False},root/"qc",db).run()
             self.assertIn("relations_disabled",{f["code"] for f in report["findings"]})
             self.assertEqual(report["status"],"PASS")
-
-    def test_post_align_uses_final_filtered(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp);sample=fixture(root)
-            config=json.loads((root/"runtime_config.json").read_text())
-            config["pipeline_mode"]="post_align"
-            (root/"runtime_config.json").write_text(json.dumps(config))
-            raw=root/"1_2d_raw/tile_SomaX_result.csv"
-            with raw.open(encoding="utf-8") as handle:
-                fields = [*next(csv.DictReader(handle)), "rejection_reason"]
-            table(root/"4_2d_filtered/tile_SomaX_rejected.csv",[],fields)
-            with closing(sqlite3.connect(":memory:")) as db:
-                report=PipelineQC(sample,{},root/"qc",db).run()
-            self.assertEqual(report["status"],"PASS",report["findings"])
 
     def test_box_iou_and_class_threshold(self):
         with tempfile.TemporaryDirectory() as temp:

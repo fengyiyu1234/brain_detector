@@ -104,7 +104,6 @@ class SavedPrealignTests(unittest.TestCase):
             {"id": "RFP", "type": "soma", "dir_key": "rfp_dir", "active": True},
         ]
         runtime = {
-            "pipeline_mode": "pre_align",
             "stitching_reference_channel": "GFP",
             "channels_routing": routing,
             "paths": {

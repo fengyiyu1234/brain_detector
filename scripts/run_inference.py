@@ -17,10 +17,6 @@ import numpy as np
 import torch
 from tqdm import tqdm
 import pandas as pd
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-from scipy.spatial import cKDTree
 from src.config.loader import load_config, expand_double_exposure_channels, expand_result_date
 from src.core.result_layout import migrate_result_layout, result_paths
 from src.core.pipeline_steps import resolve_stop_step, stop_after
@@ -32,7 +28,7 @@ from src.utils.markers import channel_marker, class_markers, split_class
 import multiprocessing.connection
 from src.core.worker import run_tile_process
 from src.core.detection_filter import (
-    FILTER_SCHEMA_VERSION, atomic_write_csv, filter_detection_df, resolve_filter_params, source_dir_for_channel,
+    FILTER_SCHEMA_VERSION, atomic_write_csv, filter_detection_df, resolve_filter_params,
 )
 from src.core.local_contrast import (
     CONTRAST_SUBDIR, contrast_paths, contrast_ready, contrast_settings, run_contrast_tile,
@@ -98,11 +94,10 @@ class _single_threaded_children:
                 os.environ[k] = v
 
 
-def stage3_worker_count(config, n_channels):
-    """Stage 3 channel workers, capped by the allocated CPU count."""
+def stage3_worker_count(n_channels):
+    """Stage 3 runs one process per channel, capped by the allocated CPU count."""
     cpus = int(os.environ.get('SLURM_CPUS_PER_TASK', os.cpu_count() or 1))
-    n = config.get('stage3_n_workers') or n_channels
-    return max(1, min(int(n), n_channels, cpus))
+    return max(1, min(n_channels, cpus))
 
 
 def run_stage3_channel_pool(routing, n_workers, src_dir, global_2d_dir, channel_3d_dir,
@@ -133,12 +128,11 @@ def run_stage3_channel_pool(routing, n_workers, src_dir, global_2d_dir, channel_
 
 
 def always_nucleus_first(config):
-    """Pre-align runs always use the nucleus_first alignment and nucleus-unit matching.
+    """Every run uses the nucleus_first alignment and nucleus-unit matching.
 
     Neither is a config choice: both keys are set here, whatever the config says."""
-    if config.get('pipeline_mode') == 'pre_align':
-        config.setdefault('pre_align_params', {})['nucleus_first'] = True
-        config.setdefault('z_linker', {}).setdefault('tf', {})['nucleus_unit_match'] = True
+    config.setdefault('pre_align_params', {})['nucleus_first'] = True
+    config.setdefault('z_linker', {}).setdefault('tf', {})['nucleus_unit_match'] = True
     return config
 
 
@@ -352,7 +346,7 @@ def validate_reused_provenance(previous, current, derived, model_hashes):
         logging.warning("Adopting legacy checkpoints with current configuration.")
         return
     if has_raw:
-        keys = ('models', 'model_classes', 'pipeline_mode')
+        keys = ('models', 'model_classes')
         changed = [key for key in keys if previous.get(key) != current.get(key)]
         def detection_routing(cfg):
             active = [ch for ch in cfg.get('channels_routing', []) if ch.get('active', True)]
@@ -377,32 +371,6 @@ def validate_reused_provenance(previous, current, derived, model_hashes):
             logging.warning("Legacy raw checkpoints have no model-content fingerprint.")
     if has_tracks and previous.get('z_linker') != current.get('z_linker'):
         logging.info("Z-link settings changed; Stage 3 manifest will rebuild tracks.")
-
-
-def validate_global_checkpoints(derived, tile_names, routing):
-    """Report stale channel outputs; Stage 3 will verify and rebuild them."""
-    stale = set()
-    for ch in routing:
-        cid = ch['id']
-        source_times = [
-            os.path.getmtime(os.path.join(
-                downstream_directory(derived, ch), f"{tile}_{cid}_result.csv"))
-            for tile in tile_names
-        ]
-        newest = max(source_times, default=0)
-        global_csv = os.path.join(derived['pATH_GLOBAL_2D'], f"{cid}_2d_global.csv")
-        tracked = os.path.join(derived['pATH_CHANNEL_3D'], f"{cid}_3d_tracked.pkl")
-        if os.path.isfile(global_csv) and os.path.getmtime(global_csv) < newest:
-            stale.add(cid)
-        if os.path.isfile(tracked) and (
-                not os.path.isfile(global_csv)
-                or os.path.getmtime(tracked) < os.path.getmtime(global_csv)):
-            stale.add(cid)
-    if stale:
-        logging.warning("Stage 3 checkpoint(s) stale and scheduled for rebuild: %s",
-                        ', '.join(sorted(stale)))
-    return stale
-
 
 
 def stage4_input_signature(derived, routing, config, geometry_source=None):
@@ -563,11 +531,9 @@ if __name__ == '__main__':
     if not base_res_path:
         raise ValueError("❌ 配置文件中缺失 pATHRESULT 输出根目录！")
         
-    pipeline_mode = config.get('pipeline_mode', 'post_align')  # "post_align" | "pre_align"
-    config.pop('start_from_stage', None)  # obsolete; all runs resume automatically
     pre_align_cfg = config.get('pre_align_params', {})
     tile_position_cfg = config.get('tile_position_params', {})
-    solve_tile_positions = pipeline_mode == 'pre_align' and tile_position_cfg.get('enabled', False)
+    solve_tile_positions = tile_position_cfg.get('enabled', False)
     migrate_result_layout(base_res_path)
     if solve_tile_positions:
         frame = tile_position_frame(config)
@@ -578,19 +544,19 @@ if __name__ == '__main__':
     # Attach derived paths for worker.py and downstream stages.
     config['derived_paths'] = derived
 
-    # Create all required directories.
+    # Create all required directories; the fusion outputs exist only with a double-exposure channel.
     os.makedirs(base_res_path, exist_ok=True)
+    has_double_exposure = any(ch.get('double_exposure') for ch in config['channels_routing']
+                              if ch.get('active', True))
     for p_key, p_path in derived.items():
-        if p_key == 'pATH_DET_FILTERED' and pipeline_mode == 'pre_align' and not any(ch.get('double_exposure') for ch in config['channels_routing'] if ch.get('active', True)):
-            continue
-        if p_key == 'pATH_DET_FUSED' and not any(ch.get('double_exposure') for ch in config['channels_routing'] if ch.get('active', True)):
+        if p_key in ('pATH_DET_FILTERED', 'pATH_DET_FUSED') and not has_double_exposure:
             continue
         if not p_path.lower().endswith(('.txt', '.csv')):
             os.makedirs(p_path, exist_ok=True)
 
     setup_logging(base_res_path)
     logging.info("Starting Multi-Channel Inference...")
-    logging.info(f"Device: {device.upper()}, Pipeline mode: {pipeline_mode.upper()}")
+    logging.info(f"Device: {device.upper()}")
 
     # Resolve channel routing and the anchor channel.
     routing_config = [ch for ch in config.get('channels_routing', []) if ch.get('active', True)]
@@ -602,21 +568,19 @@ if __name__ == '__main__':
 
     # Resolve and validate pre-align settings before detection to catch configuration
     # errors or conflicts with existing alignment results early.
-    align_settings = None
     contrast_filter = resolve_snr_filter(config)
-    if pipeline_mode == 'pre_align':
-        align_settings = nucleus_align.resolve_nucleus_first(
-            config, resolve_window_mode(config, resolve_align_settings(config, routing_config)))
-        align_settings['input_stage'] = 'filtered_2d_v1'
-        align_settings['filter_params'] = {
-            ch['id']: resolve_filter_params(config, ch) for ch in routing_config
-        }
-        if contrast_filter:
-            align_settings['contrast_filter'] = contrast_filter
-        check_align_settings(derived['pATH_ALIGN_OFFSETS'], align_settings)
-        validate_stitching_xml_frame(paths.get('pATHXML'), align_settings['stitching_reference_channel'])
-        logging.info(f"Stitching frame: {align_settings['stitching_reference_channel']}")
-        logging.info(f"Pre-align 参考通道: {align_settings['reference_channel']}")
+    align_settings = nucleus_align.resolve_nucleus_first(
+        config, resolve_window_mode(config, resolve_align_settings(config, routing_config)))
+    align_settings['input_stage'] = 'filtered_2d_v1'
+    align_settings['filter_params'] = {
+        ch['id']: resolve_filter_params(config, ch) for ch in routing_config
+    }
+    if contrast_filter:
+        align_settings['contrast_filter'] = contrast_filter
+    check_align_settings(derived['pATH_ALIGN_OFFSETS'], align_settings)
+    validate_stitching_xml_frame(paths.get('pATHXML'), align_settings['stitching_reference_channel'])
+    logging.info(f"Stitching frame: {align_settings['stitching_reference_channel']}")
+    logging.info(f"Pre-align 参考通道: {align_settings['reference_channel']}")
 
     # Expand double-exposure channels for Stage 2 detection.
     # Later stages use the original routing configuration because fusion
@@ -642,8 +606,7 @@ if __name__ == '__main__':
         config['resume_bootstrap'] = previous['resume_bootstrap']
     model_hashes = model_fingerprints(config.get('models'), project_root)
     validate_reused_provenance(previous, config, derived, model_hashes)
-    if align_settings is not None:
-        validate_cached_geometry(previous, config, base_res_path, align_settings)
+    validate_cached_geometry(previous, config, base_res_path, align_settings)
 
     config['downstream_layout_version'] = 2
     save_run_metadata(config, start_time, model_hashes=model_hashes)
@@ -711,75 +674,72 @@ if __name__ == '__main__':
         run_contrast_stage([os.path.basename(p) for p in pATHTILE_all], contrast_filter,
                            derived['pATH_DET_RES'])
     # ==========================================
-    # Stage 2.5: align channel point clouds in pre-align mode.
+    # Stage 2.5: align channel point clouds.
     # ==========================================
-    if pipeline_mode == 'pre_align':
-        prepare_alignment_inputs(
-            config, [os.path.basename(p) for p in pATHTILE_all],
-            detect_routing_config, derived['pATH_DET_RES'],
-            derived['pATH_DET_PREALIGN_FILTERED'])
+    prepare_alignment_inputs(
+        config, [os.path.basename(p) for p in pATHTILE_all],
+        detect_routing_config, derived['pATH_DET_RES'],
+        derived['pATH_DET_PREALIGN_FILTERED'])
     stop_after(config, 'filtering')
 
-    if pipeline_mode == 'pre_align':
-        align_done_flag = os.path.join(derived['pATH_ALIGN_OFFSETS'], "_align_done.flag")
-        if (os.path.exists(align_done_flag) and all(
-                nucleus_align.tile_done(os.path.basename(p),
-                                        derived['pATH_DET_PREALIGN_FILTERED'],
-                                        derived['pATH_ALIGN_OFFSETS'], routing_config, align_settings)
-                for p in pATHTILE_all)):
-            logging.info("✔️ Checkpoint 2.5 达成: 通道点云对齐已完成，直接读取对齐结果。")
-        else:
-            logging.info("阶段 2.5: 开始点云通道对齐 (pre_align 模式)...")
-            os.makedirs(derived['pATH_ALIGN_OFFSETS'], exist_ok=True)
+    align_done_flag = os.path.join(derived['pATH_ALIGN_OFFSETS'], "_align_done.flag")
+    if (os.path.exists(align_done_flag) and all(
+            nucleus_align.tile_done(os.path.basename(p),
+                                    derived['pATH_DET_PREALIGN_FILTERED'],
+                                    derived['pATH_ALIGN_OFFSETS'], routing_config, align_settings)
+            for p in pATHTILE_all)):
+        logging.info("✔️ Checkpoint 2.5 达成: 通道点云对齐已完成，直接读取对齐结果。")
+    else:
+        logging.info("阶段 2.5: 开始点云通道对齐...")
+        os.makedirs(derived['pATH_ALIGN_OFFSETS'], exist_ok=True)
 
-            save_align_settings(derived['pATH_ALIGN_OFFSETS'], align_settings)
+        save_align_settings(derived['pATH_ALIGN_OFFSETS'], align_settings)
 
-            routing_cfg_align = [ch for ch in config.get('channels_routing', []) if ch.get('active', True)]
+        routing_cfg_align = [ch for ch in config.get('channels_routing', []) if ch.get('active', True)]
 
-            # Skip completed tiles; the offsets JSON is written last as a completion marker.
-            todo = [p for p in pATHTILE
-                    if not nucleus_align.tile_done(
-                        os.path.basename(p), derived['pATH_DET_PREALIGN_FILTERED'],
-                        derived['pATH_ALIGN_OFFSETS'], routing_cfg_align, align_settings)]
-            sample_windows = None
-            if align_settings.get('sample_z_mode') in ('nonblank_center', 'soma_dense') and todo:
-                sample_windows = compute_sample_windows(
-                    todo, anchor_dir, [paths[ch['dir_key']] for ch in detect_routing_config],
-                    align_settings, derived['pATH_ALIGN_OFFSETS'])
-            n_workers = align_worker_count(pre_align_cfg, len(todo))
-            logging.info(f"  [2.5] {len(pATHTILE) - len(todo)} 个 tile 已完成，剩余 {len(todo)} 个，"
-                         f"{n_workers} 个 CPU 进程并行（纯 CPU 计算，不占 GPU）")
-            missing_csvs = run_align_pool(todo, n_workers, derived['pATH_DET_PREALIGN_FILTERED'],
-                                          derived['pATH_ALIGN_OFFSETS'], routing_cfg_align, align_settings,
-                                          sample_windows)
+        # Skip completed tiles; the offsets JSON is written last as a completion marker.
+        todo = [p for p in pATHTILE
+                if not nucleus_align.tile_done(
+                    os.path.basename(p), derived['pATH_DET_PREALIGN_FILTERED'],
+                    derived['pATH_ALIGN_OFFSETS'], routing_cfg_align, align_settings)]
+        sample_windows = None
+        if align_settings.get('sample_z_mode') in ('nonblank_center', 'soma_dense') and todo:
+            sample_windows = compute_sample_windows(
+                todo, anchor_dir, [paths[ch['dir_key']] for ch in detect_routing_config],
+                align_settings, derived['pATH_ALIGN_OFFSETS'])
+        n_workers = align_worker_count(pre_align_cfg, len(todo))
+        logging.info(f"  [2.5] {len(pATHTILE) - len(todo)} 个 tile 已完成，剩余 {len(todo)} 个，"
+                     f"{n_workers} 个 CPU 进程并行（纯 CPU 计算，不占 GPU）")
+        missing_csvs = run_align_pool(todo, n_workers, derived['pATH_DET_PREALIGN_FILTERED'],
+                                      derived['pATH_ALIGN_OFFSETS'], routing_cfg_align, align_settings,
+                                      sample_windows)
 
-            if not missing_csvs:
-                filled = nucleus_align.fill_unmeasured(
-                    [os.path.basename(p) for p in pATHTILE_all], derived['pATH_DET_PREALIGN_FILTERED'],
-                    derived['pATH_ALIGN_OFFSETS'], routing_cfg_align, align_settings)
-                for tile, channels in sorted(filled.items()):
-                    logging.info(f"  [2.5] {tile}: {channels} not measurable, given the sample median shift")
-            if missing_csvs:
-                raise RuntimeError(
-                    f"❌ [2.5] {len(missing_csvs)} 个检测 CSV 缺失，对齐结果不完整，未写完成标记。"
-                    f"请先补齐 Stage 2 检测后重跑。示例: {missing_csvs[:3]}"
-                )
-            # Write the completion marker.
-            open(align_done_flag, 'w').close()
-            logging.info("✔️ [2.5] 所有 Tile 点云对齐完成。")
+        if not missing_csvs:
+            filled = nucleus_align.fill_unmeasured(
+                [os.path.basename(p) for p in pATHTILE_all], derived['pATH_DET_PREALIGN_FILTERED'],
+                derived['pATH_ALIGN_OFFSETS'], routing_cfg_align, align_settings)
+            for tile, channels in sorted(filled.items()):
+                logging.info(f"  [2.5] {tile}: {channels} not measurable, given the sample median shift")
+        if missing_csvs:
+            raise RuntimeError(
+                f"❌ [2.5] {len(missing_csvs)} 个检测 CSV 缺失，对齐结果不完整，未写完成标记。"
+                f"请先补齐 Stage 2 检测后重跑。示例: {missing_csvs[:3]}"
+            )
+        # Write the completion marker.
+        open(align_done_flag, 'w').close()
+        logging.info("✔️ [2.5] 所有 Tile 点云对齐完成。")
 
     # ==========================================
     # Stage 2.6: dual-exposure intensity fusion.
-    # Input: aligned filtered CSVs (pre_align) or raw CSVs (post_align).
+    # Input: aligned filtered CSVs.
     # Fusion feeds the final filtered tile directory used by Stage 3.
     # ==========================================
-    if pipeline_mode == 'pre_align':
-        validate_alignment_frame(
-            derived['pATH_ALIGN_OFFSETS'],
-            [os.path.basename(p) for p in pATHTILE_all],
-            [ch['id'] for ch in routing_config],
-            align_settings['stitching_reference_channel'],
-        )
+    validate_alignment_frame(
+        derived['pATH_ALIGN_OFFSETS'],
+        [os.path.basename(p) for p in pATHTILE_all],
+        [ch['id'] for ch in routing_config],
+        align_settings['stitching_reference_channel'],
+    )
 
     stop_after(config, 'alignment')
     from src.qc.run_qc import run_alignment_stage
@@ -795,9 +755,7 @@ if __name__ == '__main__':
     if not _de_channels:
         logging.info("⏭️ [2.6] 未配置任何 double_exposure 通道，跳过融合阶段。")
     else:
-        _fusion_src = (derived['pATH_ALIGN_OFFSETS']
-                       if pipeline_mode == 'pre_align'
-                       else derived['pATH_DET_RES'])
+        _fusion_src = derived['pATH_ALIGN_OFFSETS']
         _fusion_dst = derived['pATH_DET_FUSED']
 
         def _fusion_signature(tile, channel):
@@ -821,8 +779,6 @@ if __name__ == '__main__':
                 _fusion_dst, f"{tile}_{channel['id']}_fusion_manifest.json")
 
         def _fusion_ready(tile, channel):
-            output = os.path.join(
-                _fusion_dst, f"{tile}_{channel['id']}_result.csv")
             return output_manifest_valid(
                 _fusion_manifest(tile, channel),
                 _fusion_signature(tile, channel))
@@ -871,30 +827,29 @@ if __name__ == '__main__':
     stop_after(config, 'fusion')
 
     # ==========================================
-    # Stage 2.75: publish filtered, aligned tile CSVs for Stage 3.
-    # Regular pre-align channels read 3_2d_aligned directly; only fused/post-align inputs are filtered here.
+    # Stage 2.75: filter the fused tile CSVs for Stage 3.
+    # Single-exposure channels were filtered at Stage 2.25 (the SNR filter accepts only these);
+    # Stage 3 reads them from 3_2d_aligned.
     # ==========================================
     _filter_params_by_channel = {
         ch['id']: resolve_filter_params(config, ch) for ch in routing_config
     }
     _filter_signature = {
         'schema_version': FILTER_SCHEMA_VERSION,
-        'pipeline_mode': pipeline_mode,
-        'input_stage': 'aligned_filtered_v1' if pipeline_mode == 'pre_align' else 'raw_v1',
+        # Fixed values: part of the signature of the existing Stage 2.75 checkpoints.
+        'pipeline_mode': 'pre_align', 'input_stage': 'aligned_filtered_v1',
         'params': _filter_params_by_channel,
         'filter_code_sha256': file_sha256(os.path.join(
             project_root, 'src', 'core', 'detection_filter.py')),
     }
     _filter_dst = derived['pATH_DET_FILTERED']
-    _final_filter_channels = [ch for ch in routing_config
-                              if pipeline_mode != 'pre_align' or ch.get('double_exposure')]
-    if _final_filter_channels:
+    if _de_channels:
         os.makedirs(_filter_dst, exist_ok=True)
     _filter_settings_file = os.path.join(_filter_dst, "_filter_settings.json")
     _tile_names_all = [os.path.split(p)[-1] for p in pATHTILE_all]
     _expected_filter_inputs = [
-        (_tn, _ch, source_dir_for_channel(derived, pipeline_mode, _ch))
-        for _tn in _tile_names_all for _ch in _final_filter_channels
+        (_tn, _ch, derived['pATH_DET_FUSED'])
+        for _tn in _tile_names_all for _ch in _de_channels
     ]
     _missing_sources = [
         os.path.join(_src, f"{_tn}_{_ch['id']}_result.csv")
@@ -908,30 +863,10 @@ if __name__ == '__main__':
             f"missing {len(_missing_sources)} file(s):\n  {preview}"
         )
 
-    # Pre-align: each exposure already went through the patch-fragment rule at Stage 2.25,
-    # and aligned boxes no longer sit on their patch edges.
-    _fragment_by_channel = {
-        ch['id']: (resolve_patch_fragment(config, ch) if pipeline_mode != 'pre_align' else None)
-        for ch in routing_config
-    }
-
-    _routing_by_id = {ch['id']: ch for ch in routing_config}
-
-    def _fragment_paths(tile, channel):
-        ids = [channel['id']] + ([channel['second_intensity_id']]
-                                 if channel.get('double_exposure') else [])
-        return fragment_candidate_paths(derived['pATH_DET_RES'], tile, ids)
-
-    def _final_filter_signature(source, tile, ch_id):
+    def _final_filter_signature(source, ch_id):
         settings = {'stage': 'final_filter', 'channel': ch_id,
                     'params': _filter_params_by_channel[ch_id],
                     'filter_settings': _filter_signature}
-        contrast_signature, _ = contrast_step(contrast_filter, derived['pATH_DET_RES'], tile, ch_id)
-        if contrast_signature is not None:
-            settings['contrast_filter'] = contrast_signature
-        if _fragment_by_channel[ch_id] is not None:
-            settings['patch_fragment'] = fragment_signature(
-                _fragment_by_channel[ch_id], _fragment_paths(tile, _routing_by_id[ch_id]))
         return filter_input_signature(source, settings)
 
     def _filtered_checkpoint_ready(tile, channel, source_dir):
@@ -940,7 +875,7 @@ if __name__ == '__main__':
         rejected = os.path.join(_filter_dst, f"{tile}_{ch_id}_rejected.csv")
         source = os.path.join(source_dir, f"{tile}_{ch_id}_result.csv")
         manifest = os.path.join(_filter_dst, f"{tile}_{ch_id}_filter_manifest.json")
-        signature = _final_filter_signature(source, tile, ch_id)
+        signature = _final_filter_signature(source, ch_id)
         return (os.path.isfile(target) and os.path.isfile(rejected)
                 and output_manifest_valid(manifest, signature))
 
@@ -961,7 +896,7 @@ if __name__ == '__main__':
                 _filter_dst, f"{_tn}_{_ch_id}_rejected.csv")
             _manifest_path = os.path.join(
                 _filter_dst, f"{_tn}_{_ch_id}_filter_manifest.json")
-            _signature = _final_filter_signature(_in_csv, _tn, _ch_id)
+            _signature = _final_filter_signature(_in_csv, _ch_id)
             if _filtered_checkpoint_ready(_tn, _ch, _src):
                 continue
             _params = _filter_params_by_channel[_ch_id]
@@ -971,13 +906,6 @@ if __name__ == '__main__':
                 _input_df, _params, return_stats=True, return_rejected=True,
                 context=f"{_in_csv} ({_ch_id})",
             )
-            if _fragment_by_channel[_ch_id] is not None:
-                _filtered_df, _rejected_df, _stats = suppress_patch_fragments(
-                    _filtered_df, _rejected_df, _stats, _fragment_paths(_tn, _ch),
-                    _fragment_by_channel[_ch_id])
-            _, _snr_filter = contrast_step(contrast_filter, derived['pATH_DET_RES'], _tn, _ch_id)
-            if _snr_filter is not None:
-                _filtered_df, _rejected_df, _stats = _snr_filter(_filtered_df, _rejected_df, _stats)
             atomic_write_csv(_filtered_df, _out_csv)
             atomic_write_csv(_rejected_df, _rejected_path)
             write_output_manifest(
@@ -997,54 +925,6 @@ if __name__ == '__main__':
     pATH_SRC_CSV = derived['channel_sources']
 
     stop_after(config, 'publish_filtered')
-
-    # ==========================================
-    # Stage 2.8: generate raw 2D histograms of intensity and area.
-    # Input: _filter_src (raw CSV).
-    # Output: 1_2d_raw/histograms/{tile}_{ch}_hist.png.
-    # Delete the output directory to rebuild histograms without affecting later stages.
-    # Controlled by detection_params.generate_histograms (default: true).
-    # ==========================================
-    _hist_dir = derived['pATH_HISTOGRAMS']
-    if not dp.get('generate_histograms', True):
-        logging.info("⏭️ [2.8] generate_histograms=false，跳过 raw 直方图生成。")
-        _hist_todo = []
-    else:
-        _hist_todo = [
-            (_tn, _ch)
-            for _tn in _tile_names_all
-            for _ch in routing_config
-            if _ch.get('active', True)
-            and os.path.exists(os.path.join(source_dir_for_channel(derived, pipeline_mode, _ch), f"{_tn}_{_ch['id']}_result.csv"))
-            and not os.path.exists(os.path.join(_hist_dir, f"{_tn}_{_ch['id']}_hist.png"))
-        ]
-        if not _hist_todo:
-            logging.info("✔️ Checkpoint 2.8 达成: raw 直方图已全部存在。")
-    if _hist_todo:
-        logging.info(f"阶段 2.8: 生成 {len(_hist_todo)} 个 raw 2D 直方图 ...")
-        for _tn, _ch in tqdm(_hist_todo, desc="Raw histograms"):
-            _ch_id    = _ch['id']
-            _csv_path = os.path.join(source_dir_for_channel(derived, pipeline_mode, _ch), f"{_tn}_{_ch_id}_result.csv")
-            _df_raw   = pd.read_csv(_csv_path)
-            if _df_raw.empty:
-                continue
-            _areas = ((_df_raw['x2'] - _df_raw['x1']) * (_df_raw['y2'] - _df_raw['y1'])).values
-            _means = _df_raw['mean'].values
-            fig, axes = plt.subplots(1, 2, figsize=(10, 4))
-            axes[0].hist(_means, bins=50, color='steelblue', edgecolor='none')
-            axes[0].set_title(f'Intensity (mean)  |  {_tn} / {_ch_id}  |  n={len(_means):,}')
-            axes[0].set_xlabel('mean pixel value')
-            axes[0].set_ylabel('count')
-            axes[1].hist(_areas, bins=50, color='salmon', edgecolor='none')
-            axes[1].set_title(f'Area (px²)  |  {_tn} / {_ch_id}  |  n={len(_areas):,}')
-            axes[1].set_xlabel('area (px²)')
-            axes[1].set_ylabel('count')
-            fig.tight_layout()
-            fig.savefig(os.path.join(_hist_dir, f"{_tn}_{_ch_id}_hist.png"), dpi=100)
-            plt.close(fig)
-        logging.info(f"✔️ [2.8] 直方图输出至: {_hist_dir}")
-
-    stop_after(config, 'histograms')
 
     # ==========================================
     # Tile-level stages do not need TeraStitcher XML.
@@ -1084,8 +964,7 @@ if __name__ == '__main__':
     pATHxml = next((p for p in xml_candidates if os.path.isfile(p)), None)
 
     if pATHxml:
-        if align_settings is not None:
-            validate_stitching_xml_frame(pATHxml, align_settings['stitching_reference_channel'])
+        validate_stitching_xml_frame(pATHxml, align_settings['stitching_reference_channel'])
         dir_dict, H, W, Z, z_start, disp_mat_fin = loadTeraxml(pATHxml, tile_size)
         _absd = disp_mat_fin[:, :, 2]
         _dmin, _dmax = _absd.min(), _absd.max()
@@ -1162,11 +1041,11 @@ if __name__ == '__main__':
              for cid in _active_ids},
             geom, os.path.join(derived['pATH_GLOBAL_2D'], 'seam_offsets'),
             _seam_frame if _seam_frame in _active_ids else None, seam_params,
-            stage3_worker_count(config, len(routing_config)))
+            stage3_worker_count(len(routing_config)))
         geom['seam_seg_layers'] = seam_params['seg_layers']
     stop_after(config, 'seam_offsets')
-    ch_results = run_stage3_channel_pool(
-        routing_config, stage3_worker_count(config, len(routing_config)),
+    run_stage3_channel_pool(
+        routing_config, stage3_worker_count(len(routing_config)),
         pATH_SRC_CSV, derived['pATH_GLOBAL_2D'], derived['pATH_CHANNEL_3D'], geom, zl_params,
         base_res_path)
 
@@ -1175,7 +1054,7 @@ if __name__ == '__main__':
     run_stitch_dedup_stage(config, base_res_path, geom, routing_config,
                            {ch['id']: pATH_SRC_CSV[ch['id']] if isinstance(pATH_SRC_CSV, dict) else pATH_SRC_CSV
                             for ch in routing_config},
-                           derived, stage3_worker_count(config, len(routing_config)))
+                           derived, stage3_worker_count(len(routing_config)))
     # Seam consistency of the Stage 2.9 positions + images of the worst dedup seams (read-only).
     from src.qc.run_qc import run_seam_checks
     run_seam_checks(config, base_res_path, geom, routing_config,

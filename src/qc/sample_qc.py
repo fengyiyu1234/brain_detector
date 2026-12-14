@@ -60,7 +60,7 @@ def main(argv=None):
     src_dirs = channel_sources(config, derived)
     logging.info('[QC] %s: %s', results_dir, ','.join(sorted(wanted)))
     start = time.time()
-    if 'A' in wanted and config.get('pipeline_mode') == 'pre_align':
+    if 'A' in wanted:
         from .unaligned import run as run_a
         run_check('unaligned', run_a, results_dir, config, results_dir, args.force)
     if 'C' in wanted:

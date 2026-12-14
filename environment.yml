@@ -12,7 +12,6 @@ dependencies:
   - numpy>=1.24,<2.1
   - pandas>=2.0
   - scipy>=1.10
-  - scikit-learn>=1.3
   - tqdm>=4.65
 
   # ── Image processing ────────────────────────────────────────
@@ -41,4 +40,4 @@ dependencies:
     - stardist>=0.8.0        # pretrained nucleus segmentation (TF backend)
     - csbdeep>=0.7.0         # StarDist image normalization
     - scikit-image>=0.21     # regionprops for StarDist post-processing
-    - matplotlib>=3.7        # visualization and histogram generation
+    - matplotlib>=3.7        # visualization and QC plots

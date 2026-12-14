@@ -28,7 +28,6 @@ class CoordinateContextTests(unittest.TestCase):
             with open(os.path.join(xml_dir, f"xml_merging_{channel}.xml"), "w", encoding="utf-8") as f:
                 f.write(_xml(positions))
         runtime = {
-            "pipeline_mode": "pre_align",
             "paths": {"pATHXML": os.path.join(xml_dir, "xml_merging_Olig2.xml")},
             "channels_routing": [{"id": "GFP", "active": True}, {"id": "Olig2", "active": True}],
             "detection_params": {"tILESIZE": 2048},
@@ -56,7 +55,6 @@ class CoordinateContextTests(unittest.TestCase):
                     handle.write(_xml(positions))
                 channels[ch] = directory
             runtime = {
-                "pipeline_mode": "pre_align",
                 "stitching_reference_channel": "Olig2",
                 "paths": {
                     "pATHXML": os.path.join(channels["Olig2"], "xml_merging.xml"),

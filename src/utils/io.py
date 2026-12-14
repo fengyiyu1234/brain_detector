@@ -1,7 +1,6 @@
 import os
 import numpy as np
 import xml.etree.ElementTree as ET
-import csv
 import datetime
 import json
 import platform
@@ -48,7 +47,7 @@ STAGE_UNIT_UM = 0.1
 def compute_grid_fallback_offsets(tile_paths, tile_size, overlap_pct, xy_res_um):
     """Parse '<row>_<col>'-style tile directory names into a grid and derive
     per-tile global pixel offsets, used when no TeraStitcher XML exists
-    (pre_align mode fallback). Mirrors loadTeraxml's grid outputs:
+    (fallback without a TeraStitcher XML). Mirrors loadTeraxml's grid outputs:
       dir_dict: tile_name -> (grid_row, grid_col)
       disp_mat_fin: ndarray (n_row, n_col, 3) of [ABS_X, ABS_Y, ABS_Z=0]
     """
@@ -163,15 +162,6 @@ def anchor_slice_key(stem, channel_tile, anchor_tile):
     return stem
 
 
-def listFile(path, ext):
-    filename_list, filepath_list = [], []
-    for r, d, f in os.walk(path):
-        for filename in f:
-            if ext in filename:
-                filename_list.append(filename)
-                filepath_list.append(os.path.join(r, filename))
-    return sorted(filename_list), sorted(filepath_list)
-
 def listTile(path):
     dir_list = []
     dirname_list = []
@@ -210,33 +200,6 @@ def listTile_from_local_csvs(det_res_path, anchor_ch_id, anchor_dir):
         )
     pATHTILE_all = [path_by_basename[name] for name in dirnames]
     return dirnames, pATHTILE_all
-
-def load_cached_detections(csv_path):
-    detection_map = {}
-    if not os.path.exists(csv_path): return detection_map
-    try:
-        with open(csv_path, 'r', encoding='utf-8') as f:
-            reader = csv.reader(f)
-            header = next(reader, None)
-            for row in reader:
-                if not row or len(row) < 9: continue
-                try:
-                    z_val = int(float(row[8]))
-                    x1, y1, x2, y2 = float(row[1]), float(row[2]), float(row[3]), float(row[4])
-                    class_name = row[5] # 保持读取为字符串
-                    score = float(row[6])
-                    
-                    bbox = [x1, y1, x2, y2, score, class_name]
-                    
-                    if z_val not in detection_map:
-                        detection_map[z_val] = []
-                    detection_map[z_val].append(bbox)
-                except (ValueError, IndexError):
-                    continue
-    except Exception as e:
-        print(f"Error loading cache {csv_path}: {e}")
-        
-    return detection_map
 
 def save_run_metadata(cfg, start_time_stamp, model_hashes=None):
     """Record the current run while retaining the first checkpoint's origin."""

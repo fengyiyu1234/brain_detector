@@ -31,7 +31,7 @@ def run_post_alignment_checks(config, results_dir):
     """A (unaligned tiles) and C (SNR filter) after Stage 2.5; never stop the pipeline,
     except A with qc.alignment.fail_on_unaligned."""
     qc = config.get('qc') or {}
-    if config.get('pipeline_mode') == 'pre_align' and (qc.get('unaligned') or {}).get('enabled', True):
+    if (qc.get('unaligned') or {}).get('enabled', True):
         from .unaligned import run as run_unaligned
         fail = bool((qc.get('alignment') or {}).get('fail_on_unaligned', False))
         try:
@@ -108,8 +108,6 @@ def _run_alignment_qc(config, results_dir, tiles):
     if not options.get('enabled', False):
         return {'status': 'disabled'}
     try:
-        if config.get('pipeline_mode') != 'pre_align':
-            raise ValueError('Alignment QC requires pre_align saved offsets and filtered detections')
         from .alignment import run
         # Stage 2.5 records no window for tiles without tissue (offsets fixed at 0); QC has
         # nothing to measure there.

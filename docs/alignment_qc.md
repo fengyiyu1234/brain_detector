@@ -21,7 +21,6 @@ configs containing them are rejected with a migration message.
 | alignment_qc | 2.55 | Optional alignment sensitivity QC |
 | fusion | 2.6 | Optional dual-exposure fusion |
 | publish_filtered | 2.75 | Final tile filtering/publication |
-| histograms | 2.8 | Optional raw histograms |
 | tile_positions | 2.9 | Optional tile geometry and published XMLs |
 | image_stitching | 2.95 | Optional direct image stitching |
 | z_linking | 3 | Global channel stitching and per-channel Z linking |

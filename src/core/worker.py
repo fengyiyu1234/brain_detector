@@ -86,20 +86,6 @@ def fast_cloud_read(local_path):
     # 没有任何乱七八糟的拷贝，纯粹的极速直读
     return cv2.imread(local_path, cv2.IMREAD_ANYDEPTH)
 
-def calculate_ioa(box_nuc, box_soma):
-    """计算细胞核在胞体内的占比 (Intersection over Area of Nucleus)"""
-    xA = max(box_nuc[0], box_soma[0])
-    yA = max(box_nuc[1], box_soma[1])
-    xB = min(box_nuc[2], box_soma[2])
-    yB = min(box_nuc[3], box_soma[3])
-    interArea = max(0, xB - xA) * max(0, yB - yA)
-    if interArea == 0: return 0.0
-    nucArea = (box_nuc[2] - box_nuc[0]) * (box_nuc[3] - box_nuc[1])
-    return interArea / float(nucArea)
-
-
-
-
 def stardist_regions_with_scores(labels, details, image):
     """Pair rendered StarDist labels with their original instance probabilities.
 

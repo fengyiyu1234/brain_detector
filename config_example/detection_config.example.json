@@ -56,9 +56,6 @@
         "pATHXML": null,
         "pATHRESULT": "/path/to/brain_sample/detection_results"
     },
-    "device": "cuda",
-    // Detect raw tiles and align channels from detection results.
-    "pipeline_mode": "pre_align",
     // Final global frame; it may differ from pre_align_params.reference_channel.
     "stitching_reference_channel": "RFP",
     // Tile geometry is solved in RFP coordinates; Stage 2.5 shifts are rebased there.
@@ -147,8 +144,6 @@
 
 
 
-    "ENABLE_Z_LINKER": true,
-    "stage3_n_workers": null,
     // Z linking and cross-channel matching settings.
     "z_linker": {
         "soma": {
@@ -166,9 +161,7 @@
             "min_z_layers": 1,
             "max_cell_z_span": 3,
             "max_z_gap": 0,
-            "gmm_p_thresh": 0.5,
-            "max_center_dist_ratio": 0.35,
-            "containment_z_pad": 1
+            "max_center_dist_ratio": 0.35
         }
     },
     // Physical resolution, tile geometry, and detector-specific settings.
@@ -183,8 +176,6 @@
         "eNDID": null,
         "DOWNSAMPLE": false,
         "DOWNSAMPLE_Z_STEP": 41,
-        "cross_tile_iomin_thresh": 0.5,
-        "generate_histograms": false,
         "yolo": {
             // Map raw-image percentiles to 8-bit intensity for YOLO inference.
             "norm_low": 0.1,

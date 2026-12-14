@@ -13,7 +13,7 @@ def downstream_directory(derived, channel):
 
 def channel_sources(config, derived):
     return {ch['id']: (derived['pATH_ALIGN_OFFSETS']
-                      if config.get('pipeline_mode') == 'pre_align' and not ch.get('double_exposure')
+                      if not ch.get('double_exposure')
                       else derived['pATH_DET_FILTERED'])
             for ch in config['channels_routing'] if ch.get('active', True)}
 
@@ -62,7 +62,10 @@ def resume_config(base, current, source_config):
 
 
 def raw_detection_settings(config):
-    """Exclude filtering, geometry and report settings from raw detection identity."""
+    """Exclude filtering, geometry and report settings from raw detection identity.
+
+    generate_histograms and cross_tile_iomin_thresh no longer exist, but the saved
+    runtime_config.json of earlier runs still has them."""
     from src.core.detection_filter import FILTER_KEYS
     dp = copy.deepcopy(config.get('detection_params', {}))
     for key in ('generate_histograms', 'sTARTID', 'eNDID', 'xy_resolution_um',

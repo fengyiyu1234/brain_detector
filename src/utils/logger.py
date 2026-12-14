@@ -37,11 +37,3 @@ def setup_logging(log_path=None):
             logger.addHandler(file_handler)
 
     return logger
-
-def log_message(message, log_file_path):
-    print(message)
-    try:
-        with open(log_file_path, 'a') as f:
-            f.write(message + '\n')
-    except Exception as e:
-        print(f"Error writing to log file: {e}")

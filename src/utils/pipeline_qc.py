@@ -270,7 +270,6 @@ class PipelineQC:
             self.positions[tile] = (x-xmin, y-ymin, zmax-z)
 
     def tile_stages(self, tiles):
-        pre = self.config.get("pipeline_mode", "post_align") == "pre_align"
         for ch in expand_double_exposure_channels(self.routing):
             cid = ch["id"]
             for tile in tiles:
@@ -280,11 +279,7 @@ class PipelineQC:
                 if raw_n is not None:
                     self.raw_manifest(raw, raw_n)
                 if self.enabled["filtering"]:
-                    if not pre and (cid not in self.channels or ch.get("double_exposure")):
-                        self.finding("filtering", "NOT_CHECKED", "post_fusion_filter", cid)
-                        continue
-                    folder = "2_2d_filtered" if pre else "4_2d_filtered"
-                    target = self.result / folder / raw.name
+                    target = self.result / "2_2d_filtered" / raw.name
                     kept = self.scan_boxes(target, "filtering", cid, tile, scope="filtered")
                     reject = target.with_name(f"{tile}_{cid}_rejected.csv")
                     rejected = self.scan_boxes(reject, "filter_rejected", cid, tile, scope="rejected")
@@ -697,7 +692,7 @@ class PipelineQC:
             self.finding("detection", "FAIL", "no_tiles", self.result)
         if self.enabled["detection"] or self.enabled["filtering"]:
             self.tile_stages(tiles)
-        if self.enabled["alignment"] and self.config.get("pipeline_mode") == "pre_align":
+        if self.enabled["alignment"]:
             self.alignment(tiles)
         if self.enabled["geometry"]:
             self.seams(tiles)
@@ -713,8 +708,6 @@ class PipelineQC:
         for stage, enabled in self.enabled.items():
             if not enabled:
                 self.finding(stage, "NOT_CHECKED", "disabled", "Disabled by QC configuration")
-        if not self.enabled["alignment"] or self.config.get("pipeline_mode") != "pre_align":
-            self.finding("alignment", "NOT_CHECKED", "offsets_not_applicable", "No pre_align offset check was run")
         if not self.deep:
             self.finding("integrity", "NOT_CHECKED", "relations_disabled", "ID uniqueness and cross-file relations were not checked")
         self.finding("accuracy", "NOT_CHECKED", "no_ground_truth", "Integrity checks do not establish detection/colocalization accuracy")

@@ -36,7 +36,6 @@
                 "pATHRESULT": "/path/to/brain_sample/detection_results",
                 "pATHXML": null
             },
-            "pipeline_mode": "pre_align",
             "frame_channel": "RFP",
             "channels_routing": [
                 {

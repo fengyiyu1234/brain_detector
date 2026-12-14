@@ -1,14 +1,14 @@
 # brain_detector
 
-A tile-based light-sheet microscopy pipeline for cell detection, channel alignment, 3D Z linking, and multi-channel colocalization. The primary workflow detects cells on raw channel images (`pre_align`) and estimates alignment from detections. [`solve_tile_positions.py`](src/core/solve_tile_positions.py) can also estimate tile positions from cells shared by neighboring tiles, without running TeraStitcher.
+A tile-based light-sheet microscopy pipeline for cell detection, channel alignment, 3D Z linking, and multi-channel colocalization. The primary workflow detects cells on raw channel images and estimates alignment from detections. [`solve_tile_positions.py`](src/core/solve_tile_positions.py) can also estimate tile positions from cells shared by neighboring tiles, without running TeraStitcher.
 
-In `pre_align`, set `tile_position_params.enabled: true` to solve global tile positions from filtered detections inside the pipeline. The solver exports a frame XML for Stage 3 and one `xml_merging.xml` into each original channel image directory. A structural `xml_import.xml` or existing `xml_merging.xml` is required in each channel directory; the first publication preserves it as `xml_merging.original.xml`.
+Set `tile_position_params.enabled: true` to solve global tile positions from filtered detections inside the pipeline. The solver exports a frame XML for Stage 3 and one `xml_merging.xml` into each original channel image directory. A structural `xml_import.xml` or existing `xml_merging.xml` is required in each channel directory; the first publication preserves it as `xml_merging.original.xml`.
 
 ## Start here
 
 1. Copy [`config_example/detection_config.example.json`](config_example/detection_config.example.json) to `config/config.json` and [`config_example/visualization_config.example.json`](config_example/visualization_config.example.json) to `config/vis_config.json`.
 2. Replace the example image, model, and result paths. `config/` is local and ignored by Git; the files in `config_example/` are generic templates. Configuration files accept `//` comments.
-3. Set `pipeline_mode: "pre_align"` and `tile_position_params.enabled: true` to solve tile positions from detections. Set `stop_after_step: "tile_positions"` to stop after the XMLs are written.
+3. Set `tile_position_params.enabled: true` to solve tile positions from detections. Set `stop_after_step: "tile_positions"` to stop after the XMLs are written.
 4. Run detection and inspect the filtered tile results:
 
 ```bash
@@ -25,22 +25,21 @@ The expected image layout is a channel directory containing row directories and 
 | Stage | What it does | Main output |
 | --- | --- | --- |
 | 2 | Detect 2D soma or TF boxes independently in each raw channel and tile | `1_2d_raw/<tile>_<channel>_result.csv` |
-| 2.25 | Filter raw per-tile detections before channel alignment in pre_align | `2_2d_filtered/` |
-| 2.5 | In `pre_align`, estimate per-tile channel shifts from filtered detections and write shifted CSVs | `3_2d_aligned/<tile>_offsets.json` and aligned CSVs |
+| 2.25 | Filter raw per-tile detections before channel alignment | `2_2d_filtered/` |
+| 2.5 | Estimate per-tile channel shifts from filtered detections and write shifted CSVs | `3_2d_aligned/<tile>_offsets.json` and aligned CSVs |
 | 2.6 | Optionally fuse two exposures of one logical channel, one Z slice at a time | `3_2d_aligned_fusion/` |
-| 2.75 | Publish final filtered tile CSVs for Stage 3 | `4_2d_filtered/` |
-| 2.8 | Optionally save area and intensity histograms | `1_2d_raw/histograms/` |
+| 2.75 | Filter the fused double-exposure tile CSVs for Stage 3 | `4_2d_filtered/` |
 | 2.9 | Optionally solve tile positions and publish channel XMLs | Positions in `5_2d_global/tile_positions/`; one `xml_merging.xml` in each channel image directory |
 | 3 | Place filtered boxes in global coordinates, link detections across Z, and colocalize channels | `5_2d_global/`, `6_3d_global/`, `7_colocalization/` |
 | 4 | Save cell centroids and optional summary statistics | `7_colocalization/cell_centroids/` |
 
 `stop_after_step` selects any named processing boundary or its stage number; `null` runs all steps. For example, `"detection"` (2) stops after raw detection, `"alignment"` (2.5) after saved channel offsets, `"alignment_qc"` (2.55) after optional QC, `"tile_positions"` (2.9) after XML publication, `"z_linking"` (3) after channel stitching/tracking, and `"colocalization"` (3.5) before exports. Disabled optional boundaries are rejected before processing. See [all steps and QC options](docs/alignment_qc.md). Completed CSV and PKL checkpoints are reused only when their provenance manifests match the source files and settings. Keep `runtime_config.json` with the results: it records the original run, later runs, model and code hashes, and coordinate settings.
 
-Filtering has one path and no `stage_2_75_enabled` switch. In `pre_align`, raw detections are filtered once into `2_2d_filtered/` before channel alignment. The aligned single-channel CSVs are copied from `3_2d_aligned/` into `4_2d_filtered/` without a second filter; fused double-exposure CSVs are filtered when published. In `post_align`, raw detections are filtered directly into `4_2d_filtered/`.
+Raw detections are filtered once into `2_2d_filtered/` before channel alignment. Stage 3 reads single-exposure channels from `3_2d_aligned/` directly; fused double-exposure CSVs are filtered again into `4_2d_filtered/`.
 
-Runs automatically validate and reuse completed checkpoints; `start_from_stage` is obsolete. Set `stop_after_step` to `null` or a later boundary to resume beyond a previous stop.
+Runs automatically validate and reuse completed checkpoints. Set `stop_after_step` to `null` or a later boundary to resume beyond a previous stop.
 
-## Four-channel alignment in `pre_align`
+## Four-channel alignment
 
 The typical four-channel sample has two soma channels (`GFP`, `RFP`) and two TF channels (`Sox9`, `Olig2`). Stage 2.5 first Z-links each channel's detections within a tile, then measures the shift of each channel. The method is always the same ([`src/core/nucleus_align.py`](src/core/nucleus_align.py)) and has no config switch; it needs at least one soma and one TF channel:
 
@@ -66,7 +65,7 @@ For a double-exposure channel, Stage 2 detects both exposures. Stage 2.5 gives t
 
 ## Solve tile positions from detections
 
-[`src/core/solve_tile_positions.py`](src/core/solve_tile_positions.py) is the global position solver used by optional pipeline Stage 2.9 and standalone runs. It reads filtered, unaligned `2_2d_filtered/` CSVs in pre_align mode, matches detections from the **same channel** across neighboring tile overlaps, and uses those measured seam displacements to solve tile positions. Tile names provide nominal stage-coordinate priors. The default `joint` model fits shared tile positions plus a smooth channel-dependent displacement field. Cross-channel data estimates constant offsets; local per-tile refinement is enabled by default. This geometry step does not use TeraStitcher displacement estimates.
+[`src/core/solve_tile_positions.py`](src/core/solve_tile_positions.py) is the global position solver used by optional pipeline Stage 2.9 and standalone runs. It reads filtered, unaligned `2_2d_filtered/` CSVs, matches detections from the **same channel** across neighboring tile overlaps, and uses those measured seam displacements to solve tile positions. Tile names provide nominal stage-coordinate priors. The default `joint` model fits shared tile positions plus a smooth channel-dependent displacement field. Cross-channel data estimates constant offsets; local per-tile refinement is enabled by default. This geometry step does not use TeraStitcher displacement estimates.
 
 After Stage 2 raw detections exist, run, for example:
 
@@ -116,7 +115,7 @@ Stage 3 performs several distinct kinds of overlap handling:
 
 `6_3d_global/<channel>_3d_tracked.csv` contains one representative row per Z-linked cell; the adjacent PKL holds its per-Z boxes and 3D extent. `7_colocalization/coloc_result.csv` contains the cross-channel soma result.
 
-**Configuration fields to treat carefully:** `ENABLE_Z_LINKER` and `detection_params.cross_tile_iomin_thresh` are present in some configs, but the current Python pipeline does not read them. Setting either one does not change Stage 3 behavior. The current code also does not read the solver's `tile_positions.csv` for global conversion.
+The current code does not read the solver's `tile_positions.csv` for global conversion.
 
 Changing alignment references or stitching frame geometry after global checkpoints exist requires a fresh result directory or regeneration of the affected checkpoints. Changes to filtered CSVs or Z-link settings invalidate the Stage 3 and Stage 4 manifests and trigger their rebuild. The exact stitching XML file is hashed in both manifests. Changing model content or detection settings while raw CSVs exist is rejected because those raw boxes must be recomputed first.
 
@@ -391,8 +390,6 @@ Tables are saved before plotting so they remain available if matplotlib fails.
 - [`src/core/stitcher.py`](src/core/stitcher.py): overlap handling, soma matching, and TF annotation.
 - [`src/utils/coordinate_context.py`](src/utils/coordinate_context.py): global-to-tile visualization coordinates.
 - [`src/utils/visualize.py`](src/utils/visualize.py): napari tile viewer.
-
-Legacy `post_align` and XML comparison tools remain in the repository for older datasets. The workflow above describes the current `pre_align` path and its checked-in integration limits.
 
 
 ## Saved-output pipeline QC

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from scripts.run_inference import prepare_alignment_inputs, validate_global_checkpoints
+from scripts.run_inference import prepare_alignment_inputs
 
 
 COLUMNS = ["slice_name", "x1", "y1", "x2", "y2", "class", "score", "mean", "z"]
@@ -52,27 +52,6 @@ class PipelineFilterInputTests(unittest.TestCase):
             config["detection_params"]["yolo"]["score_min"] = .85
             prepare_alignment_inputs(config, ["tile_a"], [channel], str(raw), str(filtered))
             self.assertEqual(pd.read_csv(target).score.tolist(), [.9])
-
-    def test_global_checkpoint_rejects_newer_filtered_tile_csv(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            derived = {
-                "pATH_DET_FILTERED": str(root / "filtered"),
-                "pATH_GLOBAL_2D": str(root / "global"),
-                "pATH_CHANNEL_3D": str(root / "tracked"),
-                "pATH_COLOCALIZATION": str(root / "coloc"),
-            }
-            for folder in derived.values():
-                Path(folder).mkdir()
-            source = Path(derived["pATH_DET_FILTERED"]) / "tile_a_GFP_result.csv"
-            global_csv = Path(derived["pATH_GLOBAL_2D"]) / "GFP_2d_global.csv"
-            source.touch()
-            global_csv.touch()
-            older = os.path.getmtime(global_csv) + 10
-            os.utime(source, (older, older))
-            stale = validate_global_checkpoints(
-                derived, ["tile_a"], [{"id": "GFP"}])
-            self.assertEqual(stale, {"GFP"})
 
 
 if __name__ == "__main__":
