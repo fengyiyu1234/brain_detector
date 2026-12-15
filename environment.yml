@@ -16,6 +16,7 @@ dependencies:
 
   # ── Image processing ────────────────────────────────────────
   - pillow>=10.0
+  - pyyaml>=6.0       # src/validation: Registration_ants run yamls
 
   # ── GUI / Visualization ─────────────────────────────────────
   - pyqt>=5.15        # napari Qt backend

@@ -3052,3 +3052,47 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
   以及 `refilter_detections.py`、`vis_stitched.py`、`geometry.py` 和 scikit-learn 依赖。37 个 config 同步删掉这些键，其他值不变。
 - 验证：全套测试合并前后失败项相同（4 个原有失败）；37 个 config 都能加载。
 - 影响：`stitcher.py`、`run_inference.py` 变了，已完成样本续跑时会重跑共定位。tile 位置不失效（`SOLVE_CODE_EQUIVALENT`）。
+
+## 2026-12-14 共定位人工检验工具（`src/validation`）+ 检出抽样按脑区
+
+### 起因
+- 第一轮 TSC 统计（`X:/Fengyi/TSC/stats/1213_01_tsc_ctx`）里 MADM 细胞 Olig2 单阳约 1%、Sox9 单阳约 23%，需要人工检验共定位。
+- 统计缓存的平移对照（TF 核平移 26 µm 再匹配，cortical plate，10 个四通道样本）：Olig2 单阳真实 1.6–2.4% vs 平移后 2.3–2.9%（10 个都不高于随机）；
+  neuron 形态双阳 3.4–6.7% vs 3.5–7.0%；glia 形态双阳 14–24% vs 8–14%，Sox9 单阳 21–36% vs 8–16%（有真信号）。
+  Sox9+ 细胞里 14–27% 配到 ≥ 2 个 Sox9 track。全部核里 Olig2+ 有 23–50% 是 Sox9−，MADM 的 Olig2+ 里只有约 7–17%。
+
+### 设计（用户决定）
+- 检出（漏检/误检）用已有的子体积工具 `sample_blocks`（GFP/RFP 各自 z-link 后的 track）；共定位只从检出的 Stage 4 细胞里抽单细胞。
+- 每个样本抽同样多：4 种 Sox9/Olig2 组合 × YOLO 形态 = 8 层，各 10 个，neuron 形态双阴 30 个，共 100 个；层内按 (tile, z, y, x) 排序做系统抽样
+  （等概率、分散到各 tile 和深度）。区域 = cortical plate 去掉嗅球（与统计相同，用配准已写好的每个细胞的归区）。
+- 人工只标看得见的：是否一个细胞（一个 / 不是细胞 / 2+ 个 / 不确定）、每个 TF +/−/?、TF 全阴时的形态（glia 样 / neuron 样 / ?）。
+  5 个 class 由标注按统计的规则推出。颜色这个课题不分层、不标（`strata_by_color` / `label_color` 可为其他课题打开），pipeline 的颜色自动记录。
+- 盲法：不显示样本名和分组；pipeline 的答案在自己的答案完整后才能显示，显示时冻结为 blind 答案（评分用它）。约 5% 细胞重复出现，测一致性。
+
+### 代码
+- `atlas.py`：配准运行（yaml、`labels_in_sample`、`cell_registration` 按行对回 `cell_centroids`）、CCF 本体和区域选择、X:/↔/rsstu 路径。
+  坐标：全局 px/层 + `offset_px`，× `cells.voxel_size_um`（0.65, 0.65, 8）÷ 标签 zoom（20 µm）；xy 和 z 分开换算，不假设降采样倍数
+  （配准图只是 xy 降 4 倍）。检查配准的 `cell_centroids_dir` 就是这个检测结果、体素一致；重新摆位过的样本（TSC18）拒绝。没用 nibabel（自带最小 NIfTI 读取）。
+- `sample_coloc.py`：抽样 + 导出各通道裁剪（160 px，soma z 范围 ±3 层）。每个通道按自己的 Stage 2.5 位移（xy 随深度的 profile，按原始层号求值 + 整数 dz）
+  放到拼接参考帧；显示用细胞离边缘最远的 tile；只解码需要的 tiff 条带（约快 100 倍）+ 16 线程读图。对比度按样本×通道固定（1–99.5 百分位），不按细胞拉伸。
+- `coloc_review.py`（napari，一次一个细胞，快捷键见文件头）、`coloc_common.py`、`coloc_confusion.py`：每个样本按 N_h/n_h 加权成占比矩阵，
+  样本间等权平均；CI = 先抽样本再在层内抽细胞的 bootstrap；输出 5-class 混淆矩阵（含"不是细胞"）、各类 precision/recall/真实占比、
+  每个 marker 的 sensitivity/specificity/PPV/NPV（全部、按 YOLO 形态、按颜色），按 all / FF / FW / 每个样本，以及重复一致性。
+- `sample_blocks.py`：加 `--registration --regions --exclude-regions --min-region-frac`（默认 0.8），块按 Stage 2.5 位移（中位深度）+ XML 放到全局再查标签。
+- 配置：`config/validation/tsc_coloc_ctx.json`（10 个样本，输出 `X:/Fengyi/TSC/validation/coloc_01`），示例 `config_example/validation_coloc.example.json`。
+  依赖加 `pyyaml`。不在任何 checkpoint hash 列表里，不影响 pipeline。
+
+### 验证
+- `tests/test_validation_coloc.py` 13 个（NIfTI、区域、配准查表与拒绝条件、分层/系统抽样等概率、答案规则、加权、重复项、条带读取 + 位移、评分端到端）；
+  `test_validation_gt3d`、`test_checkpoint_code_lists` 通过。GUI 用隐藏窗口实际操作过（作答、显示 pipeline 后冻结、改答、保存、翻页）。
+- 坐标链实测（10 个样本，RFP track）：原始 tile → 全局 中位误差 x ≤ 1.5 / y ≤ 0.5 px / z 0 层，CTXpl 判定一致 99.5–99.7%。
+- FW2 抽样的各层细胞数与统计缓存完全一致（CTXpl 156,058）；FW2 区域模式块抽样：12,539 个组织块里 8,440 个 CTXpl < 80% 被去掉。
+
+### 试标
+- `X:/Fengyi/TSC/validation/coloc_pilot_FF8_FW6`：210 个（200 + 10 重复），334 MB，约 3 分钟/样本（PC，经网络盘）。
+  `python -m src.validation.coloc_review X:/Fengyi/TSC/validation/coloc_pilot_FF8_FW6`，标完 `python -m src.validation.coloc_confusion <同一目录>`。
+- 预览里可见：组织边缘强 GFP 亮带上的"细胞"、预测 GFP 单色但图上只见红色的细胞等，正是要判断的情况。
+
+### 下一步
+- 用户试标，确认界面、判断标准和对比度；之后对 10 个样本生成正式 session（`--out` 用默认 `coloc_01`，试标不并入）。
+- 检出质控：10 个样本各跑 `sample_blocks` 区域模式（GFP、RFP 各 5 块）。

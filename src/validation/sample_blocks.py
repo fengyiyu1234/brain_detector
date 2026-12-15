@@ -12,6 +12,13 @@ channel's own raw image crop and its Stage 3 tracks mapped back to that raw tile
 
     python -m src.validation.sample_blocks --config config/TSC2/config_TSC_FF6.json
 
+Region mode (only blocks with >= --min-region-frac of their volume in a brain region,
+from a Registration_ants run; see src/validation/atlas.py for the coordinates):
+
+    python -m src.validation.sample_blocks --config config/TSC2/config_TSC_FF6.json \
+        --registration X:/Fengyi/TSC/registration_results/TSC_FF6/DeMBA_P5_narrow_patch_fix \
+        --regions CTXpl --exclude-regions 507 151 1016
+
 Then review on a PC:  python -m src.validation.review_app <session folder>
 and score:            python -m src.validation.confusion <session folder> [...]
 """
@@ -32,7 +39,11 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from src.config.loader import load_config, require_resolved_result_dir
+from src.validation.atlas import (Ontology, RegionSpec, RegistrationRun, localize_config_paths,
+                                  region_fraction)
 from src.validation.common import (TRACK_COLUMNS, base_class, now_iso, write_json, write_rows)
+
+DEFAULT_ONTOLOGY = "Y:/Fengyi/Registration_ants/atlas/DeMBA/CCF_v3_ontology.json"
 
 IMAGE_EXT = (".tif", ".tiff")
 
@@ -160,6 +171,50 @@ def tile_tracks(result_dir: str, tile: str, ch: str, second_id: str | None,
     return pd.DataFrame(out, columns=TRACK_COLUMNS)
 
 
+class BlockPlacer:
+    """Global (Stage 3) box of a block given in one channel's raw tile coordinates.
+
+    raw -> aligned: the channel's Stage 2.5 shift at the tile's median depth (dx, dy, dz;
+    a depth profile moves xy by a few px at most, irrelevant for a region share);
+    aligned -> global: the frame XML placement.
+    """
+
+    def __init__(self, config: dict, result_dir: str, channel: str, stacks: StackIndex):
+        from src.utils.saved_view import stage3_geometry
+        tile_size = int((config.get("detection_params") or {}).get("tILESIZE", 2048))
+        self.geometry = stage3_geometry(config["paths"]["pATHXML"], tile_size)
+        if not self.geometry:
+            raise ValueError(f"cannot read tile placement from {config['paths']['pATHXML']}")
+        self.result_dir, self.channel, self.stacks = result_dir, channel, stacks
+        self._base, self._shift = {}, {}
+
+    def z_base(self, tile: str) -> int:
+        if tile not in self._base:
+            table = raw_detections(self.result_dir, tile, [self.channel])
+            base = 1   # pipeline convention: raw_z = stack index + 1
+            if not table.empty:
+                index = self.stacks.slice_index(tile, table["source_image"], table["raw_z"])
+                base = int((table["raw_z"].to_numpy() - index)[0])
+            self._base[tile] = base
+        return self._base[tile]
+
+    def shift(self, tile: str):
+        if tile not in self._shift:
+            import json
+            path = os.path.join(self.result_dir, "3_2d_aligned", f"{tile}_offsets.json")
+            with open(path, encoding="utf-8") as f:
+                entry = json.load(f)[self.channel]
+            self._shift[tile] = (float(entry.get("dx", 0)), float(entry.get("dy", 0)), int(entry.get("dz", 0)))
+        return self._shift[tile]
+
+    def global_box(self, tile, z0, y0, x0, size_xy, size_z):
+        _, abs_x, abs_y, tile_z0 = self.geometry[tile]
+        dx, dy, dz = self.shift(tile)
+        gz0 = z0 + self.z_base(tile) + dz - tile_z0
+        return (x0 + dx + abs_x, y0 + dy + abs_y, gz0, x0 + size_xy + dx + abs_x,
+                y0 + size_xy + dy + abs_y, gz0 + size_z)
+
+
 # ── Block grid and sampling ─────────────────────────────────────────────────
 
 def block_grid(shape, overlap, params) -> dict:
@@ -266,6 +321,13 @@ def parse_args(argv=None):
     parser.add_argument("--tissue-min", type=int, default=20,
                         help="Minimum tissue-channel detections in a block for it to be sampled")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--registration", help="Registration_ants run directory (needed for --regions)")
+    parser.add_argument("--regions", nargs="+", default=[],
+                        help="Only blocks inside these structures (CCF ids or acronyms, subtrees included)")
+    parser.add_argument("--exclude-regions", nargs="+", default=[], help="Structures removed from --regions")
+    parser.add_argument("--min-region-frac", type=float, default=0.8,
+                        help="Share of a block's volume that must lie in the region")
+    parser.add_argument("--ontology", default=DEFAULT_ONTOLOGY, help="CCF ontology JSON (for --regions)")
     parser.add_argument("--sample-name", help="Name stored in the session (default: result folder's parent)")
     parser.add_argument("--out", help="Session folder (default: <pATHRESULT>/gt3d/session_<date>)")
     return parser.parse_args(argv)
@@ -273,7 +335,7 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    config = load_config(args.config)
+    config = localize_config_paths(load_config(args.config))
     require_resolved_result_dir(config)
     result_dir = config["paths"]["pATHRESULT"]
     routing = {r["id"]: r for r in config["channels_routing"] if r.get("active", True)}
@@ -281,9 +343,17 @@ def main(argv=None):
     tissue = args.tissue_channel
     if tissue == "auto":
         tissue = next((c for c, r in routing.items() if r["type"] == "tf"), "none")
+    spec = RegionSpec(Ontology(args.ontology) if args.regions else None, args.regions, args.exclude_regions)
+    registration = None
+    if not spec.whole:
+        if not args.registration:
+            raise SystemExit("--regions needs --registration")
+        registration = RegistrationRun(args.registration, config)
     params = dict(n_blocks=args.n_blocks, block_xy=args.block_xy, block_z=args.block_z,
                   guard_xy=args.guard_xy, guard_z=args.guard_z, core_safety_px=args.core_safety_px,
-                  tissue_channel=tissue, tissue_min=args.tissue_min, seed=args.seed)
+                  tissue_channel=tissue, tissue_min=args.tissue_min, seed=args.seed,
+                  region=spec.describe(), min_region_frac=args.min_region_frac if not spec.whole else None,
+                  registration=registration.describe() if registration else None)
     sample = args.sample_name or os.path.basename(os.path.dirname(os.path.normpath(result_dir)))
     out = args.out or os.path.join(result_dir, "gt3d", "session_" + now_iso()[:10].replace("-", ""))
     if os.path.exists(os.path.join(out, "session.json")):
@@ -332,6 +402,8 @@ def main(argv=None):
         tracks_by_tile = {tile: tile_tracks(result_dir, tile, ch, second_id, members, classes, stacks[ch])
                           for tile in tiles}
 
+        placer = BlockPlacer(config, result_dir, ch, stacks[ch]) if registration else None
+        n_outside = 0
         with_cells, empty = [], []
         for tile in tiles:
             tracks = tracks_by_tile[tile]
@@ -345,6 +417,13 @@ def main(argv=None):
                             continue
                         n_tracks = track_counts.get((z0, y0, x0), 0)
                         block = dict(tile=tile, z0=z0, y0=y0, x0=x0, tissue_count=n_tissue, n_tracks=n_tracks)
+                        if placer is not None:
+                            share = region_fraction(registration, spec, placer.global_box(
+                                tile, z0, y0, x0, args.block_xy, args.block_z))
+                            if share < args.min_region_frac:
+                                n_outside += 1
+                                continue
+                            block["region_fraction"] = round(share, 3)
                         (with_cells if n_tracks else empty).append(block)
         n_empty = min(args.n_empty, args.n_blocks, len(empty))
         picked, strata = choose_blocks(with_cells, args.n_blocks - n_empty, rng)
@@ -352,6 +431,8 @@ def main(argv=None):
             block["stratum"] = "cells"
         for i in sorted(rng.choice(len(empty), size=n_empty, replace=False).tolist()) if n_empty else []:
             picked.append(dict(empty[i], stratum="empty", depth_bin=None))
+        if placer is not None:
+            print(f"[gt3d] {ch}: {n_outside} tissue blocks dropped, < {args.min_region_frac:.0%} in {spec.label}")
         print(f"[gt3d] {ch}: {len(with_cells)} tissue blocks with tracks, {len(empty)} without; "
               f"sampled {len(picked) - n_empty} + {n_empty}")
         session["channels"][ch] = dict(
@@ -402,6 +483,7 @@ def main(argv=None):
             meta = dict(block_id=block_id, sample=sample, channel=ch, tile=tile,
                         origin=dict(x=cx0, y=cy0, z=cz0), shape=[cz1 - cz0, cy1 - cy0, cx1 - cx0],
                         inner=inner, stratum=block["stratum"], depth_bin=block.get("depth_bin"),
+                        region_fraction=block.get("region_fraction"),
                         tissue_count=block["tissue_count"],
                         n_tracks_in_scoring_box=n_inner, image_dir=os.path.dirname(files[0]),
                         slice_files=[os.path.basename(f) for f in files[cz0:cz1]],

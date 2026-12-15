@@ -1,0 +1,30 @@
+{
+    // Colocalization review (src/validation/sample_coloc.py). Copy to config/validation/<name>.json.
+    //   python -m src.validation.sample_coloc --validation-config config/validation/<name>.json
+    //   python -m src.validation.coloc_review <output_dir>
+    //   python -m src.validation.coloc_confusion <output_dir>
+    "output_dir": "X:/path/to/validation/coloc_01",
+
+    // Region from each sample's registration run; "include": [] = the whole sample
+    // (then "registration" may be left out). Ids or acronyms; subtrees are included.
+    "ontology_json": "Y:/Fengyi/Registration_ants/atlas/DeMBA/CCF_v3_ontology.json",
+    "regions": {"include": ["CTXpl"], "exclude": [507, 151, 1016]},
+
+    // Cells per sample and stratum; a stratum is "<YOLO form>|<TF marker combination>"
+    // (with strata_by_color: "...|<MADM colour>"). The most specific key wins.
+    "allocation": {"default": 10, "neuron|Sox9-Olig2-": 30},
+    "strata_by_color": false,   // true: also stratify by MADM colour (GFP / RFP / GFP+RFP)
+    "label_color": false,       // true: the reviewer also answers GFP / RFP for each cell
+    "repeat_fraction": 0.05,    // share of cells shown twice (reviewer consistency)
+    "seed": 20261214,
+
+    // Optional: crop_xy_px 160, crop_margin_px 24, context_z 3, contrast_percentiles [1, 99.5],
+    // min_image_bytes 1000000, read_threads 16.
+
+    "samples": [
+        {"name": "TSC_FW2", "group": "FW", "config": "Y:/Fengyi/brain_detector/config/TSC2/config_TSC_FW2.json",
+         "registration": "X:/Fengyi/TSC/registration_results/TSC_FW2/DeMBA_P5_narrow_patch_fix"},
+        {"name": "TSC_FF6", "group": "FF", "config": "Y:/Fengyi/brain_detector/config/TSC2/config_TSC_FF6.json",
+         "registration": "X:/Fengyi/TSC/registration_results/TSC_FF6/DeMBA_P5_narrow_patch_fix"}
+    ]
+}

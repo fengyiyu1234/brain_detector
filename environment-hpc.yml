@@ -16,6 +16,7 @@ dependencies:
 
   # ── Image processing ────────────────────────────────────────
   - pillow>=10.0
+  - pyyaml>=6.0       # src/validation: Registration_ants run yamls
   - opencv              # conda-forge headless-compatible build
 
   # ── PyTorch with CUDA (installed via conda pytorch channel) ─
