@@ -2,7 +2,7 @@
 
     python -m src.validation.coloc_confusion <session folder> [--out <folder>] [--answers blind|final]
 
-Scores the reviewer's frozen ("blind") answers by default. Each sample's strata are
+Scores the reviewer's last saved ("blind") answers by default. Each sample's strata are
 weighted back to its own cell counts (N_h / n_h), each sample's matrix is turned into
 shares of its cells, and samples are averaged so that every sample counts the same.
 95% CIs: bootstrap over samples (within the scope), then over cells within each
@@ -66,8 +66,10 @@ def collect(session_dir: str, which: str):
         truth = truth_class(answer, tf)
         pred = predicted_class(item, tf)
         final = record.get("answer") or {}
-        changed = (record.get("blind") is not None and
-                   truth_class(record["blind"], tf) != truth_class(final, tf))
+        # Answer held when the pipeline was first shown (older records: the blind answer,
+        # which was frozen then).
+        before = record.get("pre_reveal") or (record.get("blind") if record.get("revealed") else None)
+        changed = before is not None and truth_class(before, tf) != truth_class(final, tf)
         outcomes.append(dict(item_id=item_id, sample=item["sample"], group=item.get("group"),
                              stratum=item["stratum"], coloc_id=item["coloc_id"], tile=item["tile"],
                              pipeline_class=item["cell_class"], predicted=pred, form=item["form"],
@@ -133,7 +135,7 @@ def main(argv=None):
     parser.add_argument("session")
     parser.add_argument("--out", help="Output folder (default: <session>/results)")
     parser.add_argument("--answers", choices=("blind", "final"), default="blind",
-                        help="Score the answer frozen before the pipeline was shown (default) or the last one")
+                        help="Score the answer last saved with Enter (default) or the last edit, saved or not")
     parser.add_argument("--n-boot", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)

@@ -55,6 +55,40 @@ def _read_xml_positions(xml_path: str) -> dict[str, tuple[int, int, int]]:
     return positions
 
 
+def _match_tile_names(raw: dict[str, tuple[int, int, int]], reference: set[str],
+                      label: str) -> dict[str, tuple[int, int, int]]:
+    """Rename tiles absent from `reference` to the nearest unused reference name.
+
+    Coordinates in the name must lie within TILE_NAME_TOLERANCE, as resolve_tile_dir
+    matches folders. Unmatched names are kept, so the mapping check still reports them.
+    """
+    from src.utils.io import TILE_NAME_TOLERANCE, _name_coords
+    unused = reference - set(raw)
+    renamed = {}
+    for name, pos in raw.items():
+        target = name
+        want = _name_coords(name)
+        if name not in reference and want is not None:
+            by_distance = {}
+            for ref in unused:
+                got = _name_coords(ref)
+                if got is not None and len(got) == len(want):
+                    distance = max(abs(a - b) for a, b in zip(got, want))
+                    if distance < TILE_NAME_TOLERANCE:
+                        by_distance.setdefault(distance, []).append(ref)
+            if by_distance:
+                nearest = by_distance[min(by_distance)]
+                if len(nearest) > 1:
+                    raise CoordinateContextError(
+                        f"Ambiguous tile name {name} in '{label}': {sorted(nearest)}")
+                target = nearest[0]
+                unused.discard(target)
+        if target in renamed:
+            raise CoordinateContextError(f"Two tiles map to {target} in '{label}'")
+        renamed[target] = pos
+    return renamed
+
+
 @dataclass
 class CoordinateContext:
     """Runtime-derived mapping between global and final-frame tile coordinates."""
@@ -177,6 +211,12 @@ class CoordinateContext:
         if available:
             raw_channels = {ch: _read_xml_positions(path)
                             for ch, path in per_channel.items()}
+            # Result CSVs use the anchor channel's tile names; other channels' folders
+            # can carry drifted stage coordinates (see resolve_tile_dir).
+            reference = set(raw_channels[routing[0]["id"]])
+            raw_frame = _match_tile_names(raw_frame, reference, frame_xml)
+            raw_channels = {ch: _match_tile_names(raw, reference, per_channel[ch])
+                            for ch, raw in raw_channels.items()}
             channel_positions = {ch: normalize(raw, per_channel[ch])
                                  for ch, raw in raw_channels.items()}
         else:

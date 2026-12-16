@@ -8,8 +8,9 @@ Workflow (see sample_coloc.py, coloc_review.py, coloc_confusion.py):
   2. coloc_review   one cell at a time; the reviewer answers what is visible:
                     is it one cell, each TF marker +/-/?, and, for TF-negative cells,
                     the morphology. The pipeline's answer stays hidden until the
-                    reviewer's own answer is complete; that first answer is frozen
-                    as the "blind" answer and is the one scored.
+                    reviewer's own answer is complete; the answer last saved is the
+                    "blind" one that is scored, and the answer held when the pipeline
+                    was first shown is kept as "pre_reveal".
   3. coloc_confusion  weighted confusion matrices (each sample's strata weighted
                     back to its cell counts; every sample counts the same) with
                     bootstrap CIs over samples and over cells within strata.

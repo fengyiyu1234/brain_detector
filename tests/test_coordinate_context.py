@@ -76,6 +76,42 @@ class CoordinateContextTests(unittest.TestCase):
             self.assertEqual(tuple(context.position(self.tile, "GFP")),
                              (3466, 8668, 5))
 
+    def test_drifted_tile_folder_names_map_to_anchor_names(self):
+        # FW_66T4: the 488nm folder is 249200_297800 where the anchor has 249100_297800.
+        with tempfile.TemporaryDirectory() as result:
+            channels = {}
+            for ch, positions in (
+                ("Olig2", {"249200_297800": (15, 93, 0), "249100_309100": (1732, 65, 3)}),
+                ("GFP", {"249100_297800": (18, 101, 6), "249100_309100": (1731, 73, 9)}),
+            ):
+                directory = os.path.join(result, ch)
+                os.makedirs(directory)
+                with open(os.path.join(directory, "xml_merging.xml"), "w",
+                          encoding="utf-8") as handle:
+                    handle.write(_xml(positions))
+                channels[ch] = directory
+            runtime = {
+                "stitching_reference_channel": "Olig2",
+                "paths": {
+                    "pATHXML": os.path.join(channels["Olig2"], "xml_merging.xml"),
+                    "gfp_dir": channels["GFP"],
+                    "olig2_dir": channels["Olig2"],
+                },
+                "channels_routing": [
+                    {"id": "GFP", "dir_key": "gfp_dir", "active": True},
+                    {"id": "Olig2", "dir_key": "olig2_dir", "active": True},
+                ],
+            }
+            with open(os.path.join(result, "runtime_config.json"), "w",
+                      encoding="utf-8") as handle:
+                json.dump(runtime, handle)
+            context = CoordinateContext.from_result_dir(result)
+            self.assertEqual(set(context.frame_positions),
+                             {"249100_297800", "249100_309100"})
+            self.assertEqual(tuple(context.position("249100_297800")), (0, 28, 3))
+            self.assertEqual(tuple(context.position("249100_297800", "Olig2")),
+                             (0, 28, 3))
+
     def test_t4_coordinate_inverse_and_equivalent_expression(self):
         tmp, context = self._make_context()
         self.addCleanup(tmp.cleanup)

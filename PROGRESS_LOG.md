@@ -3096,3 +3096,105 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 ### 下一步
 - 用户试标，确认界面、判断标准和对比度；之后对 10 个样本生成正式 session（`--out` 用默认 `coloc_01`，试标不并入）。
 - 检出质控：10 个样本各跑 `sample_blocks` 区域模式（GFP、RFP 各 5 块）。
+
+### 2026-12-15 NKX/WT_66T10 配置、slurm 和提交
+
+- 样本 `X:\Fengyi\EGFR\NKX\WT_66T10`：12-15 00:43 采集完。4 通道各 24 tile × 582 层，tile 目录名各通道一致；
+  561nm 有图 22 个 tile、共 9774 层（253100_312500、253100_323800 全是补齐图）。
+- 新建 `config/EGFR/NKX/config_EGFR_WT_66T10.json`（复制自 FW_66T7；`pATHRESULT` = `detection_results_20261215`，`output_name` = `66T10`，其他参数不变）
+  和 `scripts/egfr/inference_WT_66T10_{gpu,cpu}.slurm`。检测段 1×L40S（p_bme_gpu）× 24 进程、24 核、180G，同 66T4/66T7；后处理段 8 核 / 120G，compute_partners / scavenger。
+- 已提交（`submit_split.sh WT_66T10`）：检测 2813039（gpu27，p_bme_gpu）→ 后处理 2813040（compute_partners / scavenger，afterok）。
+
+### 2026-12-15 TSC 幻灯片：每个 class 3 个示例细胞（进行中，转到 HPC 继续）
+
+- 幻灯片 https://claude.ai/artifact/X8n4KtJwUbmVm9E78gc4cF（slug `f408223e-24f0-44ef-9ca4-0e37d98095b0`）第 12–16 页
+  （`ex-astro`、`ex-oligo`、`ex-dp`、`ex-dngl`、`ex-nonglia`，接在 `classes` 页后）。每页 3 行细胞，每行 GFP | RFP | Sox9 | Olig2 | Merge。
+  同时有另一个会话在改这份幻灯片（开头加了 `clear_rehyd`、`clear_ab`，重排了页码），发布前先读线上版本，只改这 5 页和 deck.css 的 `.exg` 行。
+- 源文件：`Y:\Fengyi\pre\tsc_ff_fw_deck_source\`（HPC：`/rsstu/users/a/agrinba/DeepDesign/Fengyi/pre/tsc_ff_fw_deck_source/`），有 README。
+  - `class_examples/class_examples.py <session_dir> <out_dir>`：从试标 session `X:/Fengyi/TSC/validation/coloc_pilot_FF8_FW6`
+    （HPC：`/rsstu/users/t/tekaeser/Chlamydia/Fengyi/TSC/validation/coloc_pilot_FF8_FW6`，FF8 + FW6，CTXpl 去嗅球，200 个细胞）挑细胞、画图。
+    class 由 pipeline 的 tf + form 推出（同统计规则）。打分 = 阳性通道（框内前 25% 均值 − 局部背景）的最小值 − 阴性通道的最大值；
+    GFP/RFP 背景 > 0.35（组织边缘饱和带）−1，soma 框不在 20–60 px −0.5，GFP/RFP 框中心相距 > 10 px −0.5；每样本最多 2 个，同色 −0.4。
+    目测排除 c0199（RFP 细胞挤在一起）、c0044（两个细胞相邻）。
+    显示：soma z 范围最大投影，65 µm 视野，减去 104 µm 裁剪区中位数，按样本固定范围，GFP/RFP ×0.6、Sox9/Olig2 ×1.6，merge = 四色相加。
+  - `class_examples/images/`：15 张图 + `summary.json`。`build_ex_slides.py` 写 `project/slides/ex-*.html`（页码从 12 起），
+    文件里的 CSS 已手动改进线上 deck.css。图片已上传为 asset，blob id 写在 `build_ex_slides.py` 的 `BLOBS`；旧图已删。
+- 上传/发布工具只能读会话 scratchpad：先把文件复制到 scratchpad，上传后删掉（用户不想在 C 盘留东西）。
+- **待做（用户刚提出）：Oligo 页换成 Olig2 更亮的细胞。** 现在 3 个 Oligo 的 Olig2 都很淡（这一类在平移对照下不高于随机）。
+  下一步：把 40 个 oligo 细胞按 Olig2 信号（框内 − 背景）排序、Sox9 要低，看前 15 个的图；试标池里不够亮的话，
+  从 10 个样本的全量 Stage 4 细胞里按 Olig2 亮度挑（`src/validation/sample_coloc.py` 的裁剪导出可复用）。
+  从 PC 经网络盘读 X: 太慢（排序脚本 10 分钟没跑完，已停止），改在 HPC 上做。
+
+### 2026-12-15 vis_config 加入全部 TSC / EGFR 样本；可视化容忍 tile 目录名漂移
+
+- `config/vis_config.json` 的 `samples` 共 39 个：保留原 EGFR4、EGFR_t4/t10/t70/ET10/ETail，其余按 `config/EGFR/**`、`config/TSC*` 的
+  paths / channels_routing 生成（名字 = 配置文件名去掉 `config_`；`/rsstu/.../DeepDesign/` → `Y:/`，`/rsstu/.../Chlamydia/` → `X:/`）。
+  旧 TSC 条目（`X:/Fengyi/TSC/sampleN`、通道 id `GFP_3`）已失效，换掉；老 TSC 名字变成 `tsc11`、`tsc12q`、`tsc12t`、`tsc18`。
+- EGFR_batch4_sample4、EGFR_FW_66T4 在 prealign 下报 "Tile mapping differs"：488nm 有些 tile 目录名的坐标差 100
+  （`451400_340600` vs `451400_340700`，`249200_297800` vs `249100_297800`）。pipeline 靠 `resolve_tile_dir` 容差匹配，
+  可视化的 `CoordinateContext` 要求名字完全一致。新增 `coordinate_context._match_tile_names`：读完各通道 XML 后，
+  把 frame XML 和各通道 XML 中锚通道（routing[0]）没有的名字，改成 TILE_NAME_TOLERANCE 内最近且未占用的锚通道名。
+  只影响可视化，不在任何 hash 列表里。33 个新样本 `saved_run_context` 全部通过；加了测试。
+
+### 2026-12-15 Oligo 页重选（HPC）
+
+- 试标池 40 个 oligo 按 Olig2 信号排：最亮的 c0174、c0207、c0061 都是 FF8，FW6 的都淡或模糊，不够 3 个。
+- 改从 10 个样本全量挑：每个样本 CTXpl（去嗅球）里 Sox9− Olig2+ 的细胞按 Olig2 track 的 `source_mean` 取前 20，
+  另作一层 `top`，和正常的 100 个/样本一起用 `sample_coloc` 导出（slurm 2813810，约 25 分钟）。显示对比度只用正常抽样的细胞算（同试标），
+  前 20 不参与。框内 Olig2 信号 2–8（试标池最高 0.6）。
+- 选中：c1151 TSC_FW6 RFP neuron（最干净）、c0807 TSC_FF8 GFP neuron、c0377 TSC_FF9 RFP glia（有突起）。
+  备选 c0158 FW6 RFP、c0981 FF8 RFP、c1025 FF9 GFP。
+- 文件：`pre/tsc_ff_fw_deck_source/class_examples/oligo_bright/`（脚本、3 张图、`summary_oligo.json`、前 32 个的对照图、`rank.txt`）。
+  导出的 session（2.3G）在会话 scratchpad，会被清掉；要重做就重跑 `run.slurm`。
+- 已发布（deck 版本 1797354208-6ea8）：`ex-oligo` 页换成这 3 张图（asset 2767b2dd…、18f5a90b…、298afd3b…），
+  改了细胞标签、红字提示（"Picked from the 20 brightest Olig2-only cells per sample, not typical: this class is not above chance"）
+  和讲者备注。线上图例之前被手动改过（更短），保留。旧的 3 张 oligo 图 asset 没删（旧版本还在引用）。
+- DP 页（`ex-dp`）第 3 个细胞（FW6 c0086，Olig2 在 soma 边上）换成 c0253 TSC_FW11 GFP neuron：从同一次导出的正常抽样 DP 细胞
+  （10 样本 × glia/neuron 各 10 = 200 个，有代表性）里按信号和 Sox9/Olig2 框中心距离排序后目测挑的，Sox9 和 Olig2 核在同一位置。
+  asset b85279be…，deck 版本 1797354445-1c17。cell 1、2 没动。文件在 `oligo_bright/dp/`。
+- Astro 页（`ex-astro`）3 个都换了（旧的：RFP 挤成一团、像锥体神经元、Sox9 不在 GFP soma 里）：c0570 TSC_FW2 RFP、c0190 TSC_FF8 GFP、
+  c0678 TSC_FW2 GFP+RFP，都是 MADM 形态判为 glia 的 Sox9+ Olig2−，从同一次导出的正常抽样（10 样本 × 10 = 100 个）里排序后按星形胶质形态目测挑。
+  asset dd70bc93…、4ec559bc…、814cd53d…，deck 版本 1797355421-5a63；讲者备注改成新来源。文件在 `oligo_bright/astro/`。
+- DN glia 页（`ex-dngl`）3 个都换了，GFP/RFP 显示增益这一页改成 1.0（其他页仍 0.6，讲者备注已写明）：c0527 TSC_FW7 RFP、c0851 TSC_FW2 RFP、
+  c0241 TSC_FW11 GFP+RFP，从正常抽样的 Sox9− Olig2− glia 形态细胞（100 个）里按有细突起、soma 里无核标记目测挑。
+  三个都是 FW：FF 的候选要么发糊要么框里有 Sox9 核。asset 0cce1ab1…、3666928a…、11979464…，deck 版本 1797355704-db2c。文件在 `oligo_bright/dngl/`。
+
+### 2026-12-15 ⚠ Double-negative glia 这一类可能是系统性误判
+
+- 看了两批细胞：正常抽样的 DN glia（Sox9− Olig2− 且 YOLO 判 glia，10 样本 × 10 = 100 个）和每个样本 soma glia 分数最高的 20 个
+  （`source_score` 0.79–0.88，共 200 个，slurm 2814943）。两批一样：
+  - 大多数是圆形 soma、突起少，看着像 neuron；
+  - 少数真正"毛茸茸"像星形胶质的，soma 里或紧挨着几乎都有 Sox9 核（如 c1069 FW8、c0136 FF6、c0164 FF19、c0878 FF8），
+    更可能是 Sox9 漏配的 astro，不是真的双阴。
+- 结论：DN glia 很可能 = 被判成 glia 的 neuron + 漏了 Sox9 的 astro，是系统性误判。目测在 10 个样本里情况一样，
+  所以 FF vs FW 的比较受影响应该相近，但这一类的绝对比例不可靠。统计里用到 DN glia（以及 glia/neuron 形态划分）的结果要带这个 caveat；
+  共定位人工检验（coloc_01）会给出这一类的 precision。可能的根源：YOLO glia/neuron 形态分类，以及 Sox9 匹配漏配（Sox9+ 细胞里 14–27% 配到 ≥2 个 Sox9 track，见 12-14）。
+- 幻灯片 `ex-dngl` 换成 c0181 FF19 GFP、c0556 FW7 GFP+RFP、c1019 FW6 RFP（高分里最像 glia、soma 无核标记的；asset 232bf428…、0e4ed0b9…、aa3ce684…），
+  图例加了红字 caveat，讲者备注写了上面的发现。GFP/RFP 增益这一页 1.0。deck 版本 1797357168-6b46。
+  文件在 `pre/tsc_ff_fw_deck_source/class_examples/oligo_bright/dngl_conf/`。
+- 第 12–14 页（Astro、Oligo、DP）的 GFP、RFP 两列调亮到增益 1.0；Sox9、Olig2 和 merge 列不变（逐像素一致，merge 里 GFP/RFP 仍 ×0.6）。
+  讲者备注的显示说明已改。DN glia 页（15）的 merge 仍是之前的 1.0。deck 版本 1797357493-980a。脚本 `oligo_bright/bright_madm/rerender.py`。
+- DN glia 页（`ex-dngl`，deck 重排后现在是第 28 页）也统一：GFP/RFP 列 1.0，merge 里 GFP/RFP 回到 0.6（其他列逐像素不变）。
+  四个示例页现在显示一致。deck 版本 1797358374-bfc5。
+- 加了两页（`ex-dngl2`、`ex-dngl3`，接在 `ex-dngl` 后）：DN glia 随机细胞，不挑长相。从正常抽样的 100 个 DN glia 里按固定种子（20261215）打乱，
+  每样本 1 个、3 FF + 3 FW，只跳过组织边缘亮带（c0134、c1176、c0430、c0437）：c0332 FF11、c0702 FW6、c0866 FF9、c0767 FW11、c1156 FF6、c1195 FW7。
+  看得出：成团/像 neuron 的 soma，有的旁边或重叠有 Sox9/Olig2 核，c1156 几乎没有 MADM 信号。显示同其他页（列 1.0，merge 0.6）。deck 版本 1797358629-4f3d。
+
+### 2026-12-15 共定位复查界面：快捷键改版 + 打开细胞时缩小视野
+
+- `src/validation/coloc_review.py`（用户要求）：图层开关 q w e r t（按 session 通道顺序 GFP GFP2 RFP Sox9 Olig2）；
+  cell a s d f；Sox9 o p [；Olig2 l ; '；形态 , . /；上一个/下一个细胞 ← →（覆盖了 napari 用左右键换 z 层，z 层用滑条）；
+  显示 pipeline 从 p 改成 h（p 被 Sox9 占用）。每个细胞打开时 `reset_view` 后再缩放 `VIEW_FILL` = 0.5（裁剪宽度占画布一半 ≈ 面积 1/4）。
+- 用 session 副本（3 个细胞，scratchpad）和隐藏窗口测过全部新键；试标已存的答案没动。
+- `o` 起初不管用：当前图层的快捷键优先于 viewer 的，napari 在图像图层上把 O 绑成 orient_plane_normal（shapes 图层还占了 a/s/d/f/r/e/t/l/p/b 等）。
+  改为每个图层也绑一遍复查键（`_bind_layer`）；经 `_key_map_handler.press_key` 实测图像层、框图层上全部键都走到复查动作。
+- GFP2（第二曝光）照旧加载、默认隐藏（试过不加载，用户决定保留）；`LOAD_HIDDEN_CHANNELS = False` 可跳过。图层键 q GFP、w GFP2、e RFP、r Sox9、t Olig2。
+- 快捷键再改（用户要求，以此为准）：图层 1–5（GFP GFP2 RFP Sox9 Olig2）、cell q w e r、Sox9 a s d、Olig2 z x c、形态 0 - =；← → 翻细胞、h 显示 pipeline、b 框不变。经按键分发实测。
+- 重新保存会覆盖计分答案（用户要求）：`blind` 改为最后一次按 Enter（或 h）保存的答案，不再只冻结第一次。
+  第一次按 h 显示 pipeline 时另存 `pre_reveal`；`coloc_confusion` 的 `changed_after_reveal` 改用它比较（旧记录没有它时用当时冻结的 blind）。
+  `test_validation_coloc` 13 个通过；副本上测过：保存 → 回去改 → 再保存，blind 跟着变；看 pipeline 后改，pre_reveal 保留、changed_after_reveal = True。
+- 每个细胞打开时只显示 GFP 图层（`VISIBLE_ON_OPEN = ("GFP",)`），其他图像图层隐藏、按 1–5 打开；细胞框照常显示。
+- 上一个/下一个细胞改回 `,` `.`（用户要求）；← → 不再绑定，恢复 napari 自己的切换 z 层。实测在图像层和框图层上 ← → 都切 z、不翻细胞。
+- 用户觉得试标前 18 个很多标错，删掉了 `coloc_pilot_FF8_FW6/answers/`（c0001–c0018），从头标。图层键 1 和 2 对调：1 = GFP2、2 = GFP，3–5 不变。
+- `coloc_review --unsure-morphology`：只打开已保存答案（blind，没有则当前答案）形态为 `?` 的细胞，列表在启动时固定；没有这类细胞时退出并提示。
+  副本上测过：3 个细胞里只筛出形态 `?` 的那个，改成 glia 并保存后覆盖成功，再次启动提示没有。
