@@ -3198,3 +3198,10 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 - 用户觉得试标前 18 个很多标错，删掉了 `coloc_pilot_FF8_FW6/answers/`（c0001–c0018），从头标。图层键 1 和 2 对调：1 = GFP2、2 = GFP，3–5 不变。
 - `coloc_review --unsure-morphology`：只打开已保存答案（blind，没有则当前答案）形态为 `?` 的细胞，列表在启动时固定；没有这类细胞时退出并提示。
   副本上测过：3 个细胞里只筛出形态 `?` 的那个，改成 glia 并保存后覆盖成功，再次启动提示没有。
+
+### 2026-12-16 新样本 WT_66T70（EGFR/NKX）开跑
+
+- 数据 `/rsstu/users/t/tekaeser/Chlamydia/Fengyi/EGFR/NKX/WT_66T70`（X:\Fengyi\EGFR\NKX\WT_66T70），成像 12-16 01:16 完成；
+  4 通道各 24 tile × 607 层，561nm 有图的 tile 21 个（263300_325500、263300_336800、274600_336800 全是 padding），单曝光 640nm。
+- `config/EGFR/NKX/config_EGFR_WT_66T70.json` 从 WT_66T10 复制，只改路径、结果目录 `detection_results_20261216`、拼接图名 `66T70`。
+- `scripts/egfr/inference_WT_66T70_{gpu,cpu}.slurm`，`submit_split.sh WT_66T70` 提交：检测 2834664（gpu31）→ 后处理 2834665（afterok）。
