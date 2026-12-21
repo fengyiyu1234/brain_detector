@@ -3205,3 +3205,52 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
   4 通道各 24 tile × 607 层，561nm 有图的 tile 21 个（263300_325500、263300_336800、274600_336800 全是 padding），单曝光 640nm。
 - `config/EGFR/NKX/config_EGFR_WT_66T70.json` 从 WT_66T10 复制，只改路径、结果目录 `detection_results_20261216`、拼接图名 `66T70`。
 - `scripts/egfr/inference_WT_66T70_{gpu,cpu}.slurm`，`submit_split.sh WT_66T70` 提交：检测 2834664（gpu31）→ 后处理 2834665（afterok）。
+
+### 2026-12-19 难例挖掘第 1 步：从现有 Stage 3/4 输出找 YOLO 可能出错的细胞（`src/training/mine_candidates.py`）
+
+- 目的：重训 YOLO 用的难例，不翻 tile。只读已有 CSV（6_3d_global 的 tracked / members / link_dedup / rejections，
+  3_2d_aligned_fusion 的胜出曝光，7_colocalization 的 cell_centroids / coloc_source_3d / coloc_decisions）+ 帧 XML，不跑模型。
+- 训练样本（用户定的划分：TSC 两批各 2 个，EGFR 每批 2 个，其余用于评估）：TSC 新批次 **FF11 + FW8**（QC 全 PASS；FF8/FW6 已用于 validation），
+  旧批次 **TSC8（FF）+ TSC10（FW）**：这两个已在旧训练集里（04 文件夹），用它们不会再占用没训练过的样本，
+  旧批次 tsc12q、tsc12t、tsc18 留给评估；已训练的 tile（TSC8 348900_355200、348900_366600、360200_366600，TSC10 345100_383200）用 `--exclude-tiles` 排除。
+- 每个 soma track 的 flag：类别（glia_minority、mixed_class、tile_conflict、dn_glia、neuron_tf_pos、glia_ate_neuron、low_score）、
+  非细胞（short ≤ 2 层、dim、tiny、huge、tile_edge ≤ 4 px）、框（z_span_max = 7 层、iomin_link）。层的投票：被跨 tile 去重改成 glia 的框按它自己的 neuron 计。
+  阈值按样本×通道的分位数（score/dim 5%，尺寸 2%/98%；GFP 按胜出曝光分开）。soma 的 min_z_layers = 1，rejections 表为空，只计数。
+  YOLO 只输出胜出类的分数，"两类分数接近"拿不到，用 low_score 代替。
+- 抽样：每样本通道合并、每个 Stage 4 细胞只出一次；先抽 15% 随机对照，再按 flag 顺序各 20 个（同 tile 同 flag ≤ 4，同 tile 总数 ≤ 平均份额的 2 倍）。
+  记录每层总数（`stratum_population`），复查后可乘命中率估计错误总数。
+- 结果 `X:/Fengyi/TSC/hardmine/01_candidates`：每样本 329 个，共 1316 个（`candidates.csv`，带全局框、tile 坐标框、slice_name）；
+  `summary.csv`；`tracks/<样本>_<通道>.csv.gz` 全部 track 的特征（重抽不用再读）。PC 经网络盘 4.5 分钟。
+- **glia 有多少是只有 1–2 层判 glia 才被算成 glia（glia_minority / 全部 glia track）**：FF11 15.0% / 13.3%（GFP/RFP），FW8 7.4% / 8.2%，
+  TSC8 12.5% / 13.7%，TSC10 12.9% / 17.3%。改成多数票会翻成 neuron 的比例几乎相同（+0.1–0.3%）。
+  另外每个 glia track 里 25–40% 至少有一层判 neuron；只靠跨 tile 改标签（自己没有一层判 glia）的 19–287 个。
+- 参考：DN glia track 每通道 4.6k–14.5k，neuron 但 TF 阳性 2–4.8 万（多数应是随机重叠，命中率预计低）。
+- `tests/test_mine_candidates.py` 3 个通过。不在任何 hash 列表里，不影响 pipeline。
+- 下一步：第 2 步缩略图网格快速复查（4 键：正确 / 类别错 / 不是细胞 / 旁边有漏检），按 stratum 统计命中率；GFP 框是对齐后坐标，裁原图要减 Stage 2.5 位移（复用 `sample_coloc`）。
+  漏检（低阈值重跑 YOLO）放后面。EGFR 训练样本还没挑。
+
+### 2026-12-21 训练 / 评估样本划分（用户确认，取代 12-19 条目里的样本名单）
+
+评估样本完全不参与训练，只用于 inference 和 confusion matrix。
+
+| 课题 | 训练 | 评估 |
+|---|---|---|
+| TSC 新批次 | FF11、FW8 | FF6、FF8、FF9、FF19、FW2、FW6、FW7、FW11 |
+| TSC 旧批次 | TSC8、TSC10、tsc11 | tsc12q、tsc12t、tsc18 |
+| EGFR | batch4_sample4、batch4_sample5、t4、t10、t70、GSX/FF_H10T4、NKX/WT_66T70 | DT47、ETail、ET10、ET1、ERH、EMX/FF_28T1、FF_28T4、FW_28RH、GSX/FF_74T1、FF_74T10、FW_74T7、FW_H10T7、NKX/FW_66T4、FW_66T7、WT_66T10、WT_66Tail |
+
+- tsc11 的 3 个 tile（295000_306000、340300_317300、362900_328600）早已在训练集（02、03），所以归训练。
+- ET10 不训练：`new_MADMdata/07` 里 ET10 的 6 张 crop（316000_377200 4 张、327300_388500 2 张）和 `false_negatives.csv` 的 6 行已删除（无 zip）。
+  07 里 T70 的 9 张 crop、7 个 zip、csv 10 行保留（用户定），下次重训可加入。
+- 难例挖掘 12 个训练样本都已跑完（见下一条）。
+
+### 2026-12-21 难例挖掘第 1 步：补 tsc11 和 7 个 EGFR 训练样本
+
+- 输出 `X:/Fengyi/TSC/hardmine/02_candidates`：8 个样本各 329 个，共 2632 个，编号 h01317–h03948，接在 `01_candidates`（h00001–h01316）后面，列相同；
+  参数与 01 相同，每样本单独进程和 seed（20261221–20261228），各样本 run.json 合并在 `run.json` 的 `merged_from`。每类每样本都抽满 20 个。
+- 已训练的 tile 已排除并核对；T70 另外排除 07 的 2 个 tile（350700_353000、362000_353000），下次重训会加入。
+- `mine_candidates.py`：config 的 `pATHXML` 为 null 时（WT_66T70），改读结果目录 `runtime_config.json` 里的 XML，否则 tile_edge 和 tile 内坐标是空的。
+  `test_mine_candidates.py`、`test_checkpoint_code_lists.py` 通过。
+- glia_minority / 全部 glia track（GFP / RFP）：tsc11 15.2% / 16.5%，batch4_sample4 12.1% / 4.5%，batch4_sample5 13.5% / 6.0%，t4 5.6% / 6.3%，
+  t10 6.4% / 7.1%，t70 7.2% / 6.7%，FF_H10T4 14.2% / 10.9%，WT_66T70 19.3% / 13.3%。
+- 下一步：第 2 步缩略图网格复查，两批一起看。
