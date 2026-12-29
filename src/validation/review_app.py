@@ -3,8 +3,9 @@
     python -m src.validation.review_app <session folder> [--blind]
 
 Each cell is one box on its middle layer. In the default "edit" mode the ground
-truth starts as the pipeline's Stage 3 tracks and you correct it; with --blind,
-blocks not started yet begin empty and the pipeline layer is hidden.
+truth starts as the pipeline's Stage 3 tracks and you correct it; with --blind (the
+default for sessions whose session.json asks for it), blocks not started yet begin empty
+and the pipeline layer is hidden.
 
 Keys (also listed in the side panel):
   n / g      selected boxes -> neuron / glia (nothing selected: class for new boxes)
@@ -12,11 +13,17 @@ Keys (also listed in the side panel):
   c          copy the pipeline box under the mouse into the ground truth
   v          show / hide the pipeline layer
   , / .      previous / next block
+  e          two-exposure blocks (GFP + GFP2): side by side on / off
   r          (napari) draw a rectangle on the current layer = add a missed cell
   Delete     (napari) delete selected boxes = false detection
 
 Move or resize a box instead of deleting and redrawing it: a kept box stays linked to
 its track. Annotations are saved after every change.
+
+Two-exposure blocks: annotate on the left, the right one is a reference with a
+read-only copy of the boxes.
+
+"Skip block": bad image, not scored. Few or no cells is not a reason to skip.
 """
 from __future__ import annotations
 
@@ -33,21 +40,27 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import napari
-from qtpy.QtWidgets import (QHBoxLayout, QLabel, QListWidget, QMessageBox, QPushButton,
-                            QVBoxLayout, QWidget)
+from qtpy.QtWidgets import (QHBoxLayout, QInputDialog, QLabel, QListWidget, QMessageBox,
+                            QPushButton, QVBoxLayout, QWidget)
 
 from src.validation.common import (block_dir, gt_from_predictions, inside, load_block_meta,
                                    load_gt, load_pred_tracks, load_review, load_session, now_iso,
                                    save_gt, save_review)
 
 COLORS = {"neuron": (0.2, 0.8, 1.0, 1.0), "glia": (1.0, 0.6, 0.1, 1.0), "uncertain": (1.0, 0.2, 1.0, 1.0)}
-STATUS_MARK = {"reviewed": "[done]", "in_progress": "[....]", "todo": "[    ]"}
+STATUS_MARK = {"reviewed": "[done]", "in_progress": "[....]", "todo": "[    ]", "skipped": "[skip]"}
+FINISHED = ("reviewed", "skipped")
+SKIP_REASONS = ["poor image quality", "out of focus / blurred", "tissue damaged or folded",
+                "artefact (bubble, debris, stitching)"]
+SKIP_PROMPT = ("Why can this block not be judged?\n"
+               "(Few or no cells is NOT a reason: mark such a block reviewed.)")
 HELP = ("n / g : selected -> neuron / glia\n"
         "        (none selected: class of new boxes)\n"
         "u : toggle uncertain (not scored)\n"
         "c : copy pipeline box under mouse\n"
         "v : show / hide pipeline boxes\n"
         ", / . : previous / next block\n"
+        "e : 2nd exposure side by side on / off\n"
         "r : draw box (missed cell)\n"
         "Delete : remove selected (false detection)\n"
         "Move/resize boxes; do not delete and redraw.\n"
@@ -67,7 +80,8 @@ class ReviewApp:
     def __init__(self, session_dir: str, blind: bool):
         self.session_dir = session_dir
         self.session = load_session(session_dir)
-        self.blind = blind
+        # sessions written by sample_blocks since 2026-12-28 ask for blind review
+        self.blind = blind or self.session.get("params", {}).get("review_mode") == "blind"
         self.block_ids = [b["block_id"] for b in self.session["blocks"]]
         if not self.block_ids:
             raise SystemExit("Session has no blocks")
@@ -76,12 +90,14 @@ class ReviewApp:
         self.next_id = 0
         self._syncing = False
         self.gt_layer = self.pred_layer = None
+        self.reference_layers: list = []    # 2nd exposure: image, box, pipeline, GT copy
+        self.side_by_side = True
         self.viewer = napari.Viewer(title=f"3D ground truth - {self.session.get('sample', '')}")
         self._build_panel()
         self._bind_keys(self.viewer)
         self.viewer.dims.events.current_step.connect(lambda event: self._update_overlay())
         start = next((i for i, b in enumerate(self.block_ids)
-                      if load_review(session_dir, b).get("status") != "reviewed"), 0)
+                      if load_review(session_dir, b).get("status") not in FINISHED), 0)
         self.index = -1
         self.load_block(start)
 
@@ -105,6 +121,9 @@ class ReviewApp:
         self.reviewed_button = QPushButton()
         self.reviewed_button.clicked.connect(self.toggle_reviewed)
         layout.addWidget(self.reviewed_button)
+        self.skip_button = QPushButton()
+        self.skip_button.clicked.connect(self.toggle_skipped)
+        layout.addWidget(self.skip_button)
         reset = QPushButton("Reset this block")
         reset.clicked.connect(self.reset_block)
         layout.addWidget(reset)
@@ -132,10 +151,16 @@ class ReviewApp:
             f"<b>{self.session.get('sample', '')}</b> - block {self.index + 1}/{len(self.block_ids)}<br>"
             f"{meta['block_id']}<br>channel {meta['channel']}, tile {meta['tile']}, "
             f"stratum {meta.get('stratum')}<br>mode <b>{review.get('mode')}</b>, "
-            f"status <b>{review.get('status')}</b><br>"
-            f"in scoring box: {scored_gt} GT cells, {scored_pred} pipeline tracks")
+            f"status <b>{review.get('status')}</b>"
+            + (f" ({review.get('skip_reason')})" if review.get("status") == "skipped" else "")
+            + f"<br>in scoring box: {scored_gt} GT cells, {scored_pred} pipeline tracks"
+            + (f"<br>left: <b>{meta['channel']}</b> (annotate), right: "
+               f"<b>{meta.get('second_exposure')}</b> (reference)"
+               if self.reference_layers and self.viewer.grid.enabled else ""))
         self.reviewed_button.setText("Mark NOT reviewed" if review.get("status") == "reviewed"
                                      else "Mark reviewed and go to next")
+        self.skip_button.setText("Un-skip this block" if review.get("status") == "skipped"
+                                 else "Skip block (cannot be judged)")
         self.default_label.setText(f"New boxes: <b>{self.default_class}</b>")
 
     def _update_overlay(self):
@@ -174,34 +199,39 @@ class ReviewApp:
         self._build_layers()
         self._refresh_panel()
 
-    def _build_layers(self):
-        self.gt_layer = self.pred_layer = None
-        self.viewer.layers.clear()
-        folder = block_dir(self.session_dir, self.meta["block_id"])
-        image = tifffile.imread(os.path.join(folder, "image.tif"))
+    def _add_image(self, path: str, name: str, visible: bool = True):
+        image = tifffile.imread(path)
         low, high = np.percentile(image, [1, 99.8])
-        self.viewer.add_image(image, name=self.meta["channel"], colormap="gray",
-                              contrast_limits=(float(low), float(max(high, low + 1))))
-        second = os.path.join(folder, "image2.tif")
-        if os.path.isfile(second):
-            image2 = tifffile.imread(second)
-            low2, high2 = np.percentile(image2, [1, 99.8])
-            self.viewer.add_image(image2, name=f"{self.meta.get('second_exposure')} (2nd exposure)",
-                                  colormap="gray", visible=False,
-                                  contrast_limits=(float(low2), float(max(high2, low2 + 1))))
+        return self.viewer.add_image(image, name=name, colormap="gray", visible=visible,
+                                     contrast_limits=(float(low), float(max(high, low + 1))))
+
+    def _add_scoring_box(self, name: str, visible: bool = True):
         inner = self.meta["inner"]
         box = self.viewer.add_shapes([np.array([[inner["y0"], inner["x0"]], [inner["y1"], inner["x1"]]])],
                                      shape_type="rectangle", edge_color="yellow", face_color="transparent",
-                                     edge_width=1, name="scoring box")
+                                     edge_width=1, name=name, visible=visible)
         box.editable = False
+        return box
 
+    def _add_pred(self, name: str, visible: bool):
         pred = self.viewer.add_shapes(
             [rectangle(t["z"], t["x1"], t["y1"], t["x2"], t["y2"]) for t in self.tracks] or None,
             ndim=3, shape_type="rectangle", face_color="transparent", edge_width=1, opacity=0.7,
-            edge_color=[COLORS[t["class"]] for t in self.tracks] or "white",
-            name="pipeline (read-only)", visible=False)
+            edge_color=[COLORS[t["class"]] for t in self.tracks] or "white", name=name, visible=visible)
         pred.editable = False
-        self.pred_layer = pred
+        return pred
+
+    def _build_layers(self):
+        self.gt_layer = self.pred_layer = None
+        self.reference_layers = []
+        self.viewer.grid.enabled = False
+        self.viewer.layers.clear()
+        folder = block_dir(self.session_dir, self.meta["block_id"])
+        inner = self.meta["inner"]
+        # left panel (layers 0-3)
+        self._add_image(os.path.join(folder, "image.tif"), self.meta["channel"])
+        self._add_scoring_box("scoring box")
+        self.pred_layer = self._add_pred("pipeline (read-only)", visible=False)
 
         self._syncing = True
         gt = self.viewer.add_shapes(
@@ -212,12 +242,60 @@ class ReviewApp:
                                              "anchor": "upper_left"})
         self._syncing = False
         self.gt_layer = gt
+
+        # right panel (layers 4-7): 2nd exposure, same tile and layers
+        second = os.path.join(folder, "image2.tif")
+        if os.path.isfile(second):
+            name = self.meta.get("second_exposure") or "2nd exposure"
+            show = self.side_by_side
+            self.reference_layers = [
+                self._add_image(second, f"{name} (reference)", visible=show),
+                self._add_scoring_box(f"scoring box ({name})", visible=show),
+                self._add_pred(f"pipeline ({name}, read-only)", visible=False),
+                self.viewer.add_shapes(
+                    None, ndim=3, shape_type="rectangle", face_color="transparent", edge_width=2,
+                    name=f"ground truth ({name}, read-only copy)", visible=show,
+                    features=pd.DataFrame({"cell_id": [], "label": []}, dtype=object),
+                    text={"string": "{label}", "size": 9, "color": "white", "anchor": "upper_left"})]
+            self.reference_layers[3].editable = False
+            self._update_mirror()
+            self.viewer.grid.stride = 4
+            self.viewer.grid.shape = (1, 2)
+            self.viewer.grid.enabled = show
+
         gt.events.data.connect(self._on_data)
         self._bind_keys(gt)
         self.viewer.layers.selection.active = gt
         self.viewer.dims.set_current_step(0, (inner["z0"] + inner["z1"]) // 2)
         self.viewer.reset_view()
         self._update_overlay()
+
+    def _update_mirror(self):
+        """GT boxes -> read-only copy on the 2nd exposure."""
+        if len(self.reference_layers) < 4:
+            return
+        mirror = self.reference_layers[3]
+        mirror.data = [self._cell_rectangle(c) for c in self.cells]
+        mirror.features = self._features()
+        if self.cells:
+            mirror.edge_color = np.array([cell_color(c) for c in self.cells])
+        refresh_text = getattr(mirror, "refresh_text", None)
+        if refresh_text:
+            refresh_text()
+        mirror.refresh()
+
+    def toggle_side_by_side(self):
+        if not self.reference_layers:
+            self.viewer.status = "This block has no second exposure"
+            return
+        self.side_by_side = not self.side_by_side
+        image, box, pred, mirror = self.reference_layers
+        image.visible = box.visible = mirror.visible = self.side_by_side
+        pred.visible = self.side_by_side and self.pred_layer.visible
+        self.viewer.grid.enabled = self.side_by_side
+        self.viewer.layers.selection.active = self.gt_layer
+        self.viewer.reset_view()
+        self._refresh_panel()
 
     def _cell_rectangle(self, cell):
         return rectangle(cell["z"], cell["x1"], cell["y1"], cell["x2"], cell["y2"])
@@ -278,6 +356,7 @@ class ReviewApp:
             if refresh_text:
                 refresh_text()
             layer.refresh()
+            self._update_mirror()
         finally:
             self._syncing = False
 
@@ -313,7 +392,16 @@ class ReviewApp:
         self._restyle()
         self._save()
 
+    def _blind_lock(self) -> bool:
+        """Blind blocks keep the pipeline hidden until they are marked reviewed."""
+        if self.review.get("mode") == "blind" and self.review.get("status") != "reviewed":
+            self.viewer.status = "Blind block: pipeline boxes are shown only after it is marked reviewed"
+            return True
+        return False
+
     def copy_prediction(self):
+        if self._blind_lock():
+            return
         self.sync_from_layer()
         _, y, x = (float(v) for v in self.viewer.cursor.position[-3:])
         z = int(self.viewer.dims.current_step[0])
@@ -333,8 +421,12 @@ class ReviewApp:
         self._save()
 
     def toggle_predictions(self):
+        if self._blind_lock():
+            return
         if self.pred_layer is not None:
             self.pred_layer.visible = not self.pred_layer.visible
+            if self.reference_layers:
+                self.reference_layers[2].visible = self.pred_layer.visible and self.side_by_side
 
     def step(self, delta: int):
         index = self.index + delta
@@ -349,8 +441,30 @@ class ReviewApp:
             return
         self.review["status"] = "reviewed"
         self.review["reviewed"] = now_iso()
+        self.review.pop("skip_reason", None)
         self._save()
         self.step(1)
+
+    def toggle_skipped(self):
+        """Skip (not scored) / un-skip."""
+        self.sync_from_layer()
+        if self.review.get("status") == "skipped":
+            self.review["status"] = "in_progress"
+            self.review.pop("skip_reason", None)
+            self._save()
+            return
+        reason, ok = QInputDialog.getItem(None, "Skip block", SKIP_PROMPT, SKIP_REASONS, 0, True)
+        reason = str(reason).strip()
+        if not ok or not reason:
+            return
+        self.skip(reason)
+        self.step(1)
+
+    def skip(self, reason: str):
+        self.review["status"] = "skipped"
+        self.review["skip_reason"] = reason
+        self.review["skipped"] = now_iso()
+        self._save()
 
     def reset_block(self):
         mode = self.review.get("mode", "edit")
@@ -366,6 +480,7 @@ class ReviewApp:
     def _bind_keys(self, target):
         bindings = {"n": lambda: self.set_class("neuron"), "g": lambda: self.set_class("glia"),
                     "u": self.toggle_uncertain, "c": self.copy_prediction, "v": self.toggle_predictions,
+                    "e": self.toggle_side_by_side,
                     ",": lambda: self.step(-1), ".": lambda: self.step(1)}
         for key, action in bindings.items():
             target.bind_key(key, lambda _target, action=action: action(), overwrite=True)

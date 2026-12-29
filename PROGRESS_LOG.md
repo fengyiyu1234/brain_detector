@@ -3254,3 +3254,204 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 - glia_minority / 全部 glia track（GFP / RFP）：tsc11 15.2% / 16.5%，batch4_sample4 12.1% / 4.5%，batch4_sample5 13.5% / 6.0%，t4 5.6% / 6.3%，
   t10 6.4% / 7.1%，t70 7.2% / 6.7%，FF_H10T4 14.2% / 10.9%，WT_66T70 19.3% / 13.3%。
 - 下一步：第 2 步缩略图网格复查，两批一起看。
+
+### 2026-12-21 旧训练数据精简：`T…` 图自动改框 + 标注 UI（`src/training/`）
+
+- **VER3 清查**（train6 用的训练集，`Y:/Fengyi/MADM_training/Fengyi_trainingData/VER3`，已从 `VER3.tar` 解压并逐个比对；md5 c9b781bf35739552944af691fd9bbe7c）：
+  训练 4898 张 / 18,523 框，验证 2099 张 / 10,362 框。来源：
+  - `T…`（3464 张）和 `*_RG0_*`（3064 张）是别人标的：每个视野 8 个文件，`GR`/`GRs` 只是交换通道名、图像相同，`s` 是轻微处理过的版本；
+    真正不同的只有 866 + 766 张。框固定 20 / 32 px，只框胞体，只有突起的 glia 基本没标。
+  - 用户自己标的 471 张（训练 316，验证 155），两边有 9 个 tile 重叠，验证集不独立；框中位数 neuron 39 px、glia 60 px。
+  - **按 tile 名比对没有评估样本**：只有 t4、t10、t70、batch4_sample4、batch4_sample5、tsc11。
+  - **更正 12-11 和 12-19 的条目**：TSC8、TSC10（`new_MADMdata/04`）和 03 文件夹不在 VER3 里，train6 没有用过。划分不变。
+  - train6 验证混淆矩阵：匹配到真实细胞的 glia 预测里 26%（601/2272）其实是 neuron；真 glia 有 16%（334/2056）判成 neuron。
+- neuron 胞体直径：`T…` 约 10–11 px，RG0 约 15–16 px，用户的图约 16 px → `T…` 图放大 1.5 倍（实测 1.46–1.64），RG0 只需放大框。
+- **标注规则（用户定）**：glia 成团、能认出是一个细胞就标，框住整团突起；零散细丝不标。`T…` 保留（标准图），用户自己的图多是难图。
+- 新脚本（不在任何 hash 列表里，不影响 pipeline）：
+  - `prep_old_labels.py`：去重复变体、放大 1.5 倍、neuron 框 39 px、glia 框扩到整团突起；用 train6 模型 + 亮团检测找漏标；分成 review / audit / auto。
+  - `label_app.py`：napari 标注 UI，快捷键见文件头，断点续审；对比度面板（黑白电平、gamma、每张自动）只影响显示。`T…` 已换成 16-bit（见下）。支持 16-bit 图和前后层 stack，之后的难例也用它（stack 还没用真实数据试过）。
+  - `export_labels.py`：导出 512 图 + YOLO txt + `manifest.csv`；**抽查没审完时不导出自动通过的图**。`--report` 看进度。
+  - `label_session.py`：公共部分。测试 `tests/test_label_session.py` 11 个通过；UI 用真实 Qt 键鼠事件测过。
+- **`T…` 处理结果**（`Y:/Fengyi/MADM_training/label_sessions/T_x1.5`，CPU 11 分钟）：866 张、1558 框（neuron 901，glia 657）。
+  - 自动通过 536 张，要审 280 张，随机抽查 50 张（种子 20261221）。
+  - glia 框可靠 371 / 657（56%），边长 10/50/90 分位 41 / 67 / 91 px；不可靠：挤在一起 153，太小 70，没信号 38，太大 19，类别有争议 6。
+  - 疑似漏标 323 个。按图计：没标的突起团 145 张，模型认为有 glia 50 张、有 neuron 67 张（一张图可有多种原因）。
+  - 核对全部通过（866 张）：图尺寸、框数、类别数与旧标注一致，每个旧标注都落在同类新框里，框不出界，分组与标记一致。另看了 12 张自动通过的图，没发现明显错误。
+- PC 有 Quadro P5000，但 `brain_detector` 环境的 torch 是 CPU 版，没用上。
+- 下一步：审 280 + 50 张 → 导出；RG0 同样处理（图不放大）；3948 个难例按 512 + 前后层做成 session；重新划分验证集（只用用户标的 TSC/EGFR 图，按 tile）。
+- **`T…` 换成 16-bit 原图**（`src/training/attach_16bit.py`）：原图 `J:/Data_compression_study/tiff_split`，与 VER3 同一批裁图，两个通道合在一个 3 通道 uint16 TIFF 里
+  （通道 0 = ch1，1 = ch2，第三通道全 0）；`RG0` 有 376 个视野也在里面。866 张逐张按内容核对（相关系数最低 0.963，中位 0.9998，并确认不是另一个通道）后切换，
+  放大 1.5 倍，`low/high` = 该 crop 的 0.1 / 99.9 百分位（没有整层图，不能按整层算）。框不变；8-bit 的清单备份在 `items_8bit.csv`，PNG 保留。
+  导出时按 low/high 转 8-bit PNG，同时存 16-bit。自动改框和找漏标用的是 8-bit 版。
+  tiff_split 的 label 是 6 类（RG GG YG RN GN YN，区分红 / 绿 / 黄），以后可能有用。
+- 注意：直接跑含 `np.corrcoef` 的脚本要设 `MKL_THREADING_LAYER=sequential`，否则无提示退出（127）。
+- **标注 UI 改版**（用户要求）：去掉“看另一个通道”。绿 = 确定，红 = 不确定的自动框，品红 = 疑似漏标（接受后才保存）；实线 = neuron，虚线 = glia。
+  面板加了增 / 删 / 改类 / 撤销按钮；鼠标拖动可画框、改大小、移动；N / G / D 直接作用于鼠标下的框。框的编辑逻辑拆到 `label_editor.py`，界面在 `label_app.py`。
+  红框不处理也会按标签保存。检查：`test_label_session` 13 个测试通过；真实鼠标 / 键盘事件测试 22 项通过（试验 session）。改版时 `T_x1.5` 还没有已保存的标注。
+- **修复标注 UI 报错** `index 26 is out of bounds for axis 0 with size 26`：框图层隐藏时（按 `B`，或当前图没有框）napari 不更新线段编号，再写入更少的线段颜色就报错，框会一直不显示。
+  改为先显示图层再写数据（`label_app.py` 的 `draw`）。另加 `--item t0345`，可直接打开到某一张。试验 session 上复现后修复，隐藏后重画的 3 种情况和 22 项操作测试通过。只影响显示，不影响已保存的框。
+- **`T…` 去掉重复通道**（`src/training/drop_duplicate_channels.py`，用户确认规则）：每个视野有 ch1 / ch2 两张，两个通道都有信号的细胞让两张图像同一张图的清晰版和模糊版。
+  两张相关系数 >= 0.7 且框相同 >= 80% 时只留一张（已标过的优先，其次框多，再次更清晰），另一张改到 queue `duplicate`，UI 不打开，导出跳过（`export_labels.py` 已改）。
+  433 个视野中 182 个去掉一张（auto 114、review 55、audit 13）；待审 200 -> 156；被去掉的已标图 5 张（另一张同样有这些框），只在被去掉那张里的细胞 3 个。
+  原图、pre/、labels/ 不动，旧清单备份为 `items_before_dedup.csv`。`test_label_session` 14 个测试通过。
+- **`T…` 只用用户审过的图**：抽查 37 张中 14 张（38%）被 Exclude，自动通过的 422 张估计约 160 张不可用，用户决定不看、不用（`T_x1.5/meta.json` 设 `use_auto: false`，`export_labels.py` 遵守）。
+  用户审完：review 225 张（exclude 96、edited 95、correct 34），audit 37 张（exclude 14、correct 22、edited 1）；保留 152 张，切成 203 个 512 块（neuron 244、glia 333）。
+- **新建 `Y:/Fengyi/MADM_training/Fengyi_trainingData/VER4`**（只复制，VER3 和 session 不动；1551 个文件逐个 md5 核对）：
+  training 519 张 = 用户自己标的 316 + 审过的 T 块 203；val 155 张 = 用户自己标的；T 块的 16-bit 在 `extra/T_16bit`；`manifest.csv` 记录每张来源；`README.txt` 说明。
+  未包含：RG0（还没审）、VER3 的 _s/_GR/_GRs 副本、自动通过的 T 图。`data.yaml` 的 path 按 VER3 的 HPC 路径改成 VER4。
+- **RG0 按 T 图方式处理，先抽查**（用户决定）：`prep_old_labels.py` 加 `--kind RG0`（不放大，旧框固定 32 px，编号 r0001…）；`attach_16bit.py` 加 `--allow-missing`（无原图的保留 PNG）。
+  Session `Y:/Fengyi/MADM_training/label_sessions/RG0`：766 张（383 视野），旧框 4838（glia 793，可靠 577），疑似漏标 919（glia 突起团 324 张图、模型找到的 neuron 215 张图）。
+  766 张全部对上 16-bit 原图（最低 0.953，中位 0.9997）。重复通道只去掉 26 张。队列：review 500、audit 46、auto 194、duplicate 26。
+  RG0 的 neuron 标得比 T 齐，框的大小合适；问题主要是 glia 突起团漏标。先让用户标 audit（`label_app ... --queue audit`），再决定 review 怎么处理。`test_label_session` 15 个测试通过。
+
+### 2026-12-22 训练数据整理：当前进度（取代 12-21 条目里的“下一步”）
+
+- **T 图（`label_sessions/T_x1.5`）已完成**：用户审完 review 225 + audit 37；只用审过并保留的 152 张（203 个 512 块），自动通过的 422 张不用（`meta.json` 的 `use_auto: false`）。
+  用户的判断：T 系列整体质量一般，glia 标注也一般；数量不够的部分由用户新标的数据补。
+- **VER4 已建**（`Y:/Fengyi/MADM_training/Fengyi_trainingData/VER4`）：training 519 张（用户自己标的 316 + T 块 203），val 155 张（用户自己标的），还没有 RG0。
+- **RG0（`label_sessions/RG0`）正在抽查**：用户在 UI 里标 46 张 audit（`python -m src.training.label_app Y:/Fengyi/MADM_training/label_sessions/RG0 --queue audit`），12-22 开始时 0 张已答。
+  - 抽查结果好（Exclude 少）：自动通过的 194 张直接用；待审 500 张再商量怎么减（例如只看疑似漏标 glia 的图）。
+  - 抽查结果差：同 T 图，只用审过的图。
+  - 定下来后用 `export_labels` 导出，加进 VER4（同样只复制，写进 manifest）。
+- **之后**：用户自己样本的难例 session（3948 个候选，`X:/Fengyi/TSC/hardmine/01_candidates`、`02_candidates`，重点 DN glia；512 px、16-bit、前后层），尚未开始，裁图数量等细节未定；
+  new_MADMdata 03 / 04 / 07 中标完的部分是否加入未定；之后重新训练。
+- **代码**：`src/training/` 下的标注工具（label_session / label_editor / label_app / prep_old_labels / attach_16bit / drop_duplicate_channels / export_labels）和 `tests/test_label_session.py`（15 个测试）都还没 commit。
+- **注意**：
+  - 远程桌面断开时 napari 拿不到 OpenGL，标注窗口启动即退出（`GL_MAX_TEXTURE_SIZE invalid operation`），重新连上即可。
+  - 同一个 session 不要同时开两个标注窗口；改了 `items.csv`（例如去重）后要重开窗口才生效。
+
+### 2026-12-22 RG0 加进 VER4；P5 难例第一批 session（`hardmine_01`）；标注 UI 改快捷键
+
+- **RG0 抽查结论**（46 张，全部来自没有漏标提示的图）：正确 38、修改 5、排除 3。neuron 205 个旧框一个没删没改类，只补 2 个；glia 原 21 个补了 7 个（4 张图），找漏标的程序在这几张上都没报。
+  噪声集中在少数视野：`357000_321700_275300`（第 46 张 r0752 所在，像素噪声中位 43，全体中位 4）、`333100_310100_230900`、4 个 `*_10x_*` 视野。
+  旧图都是 P30，用户的新样本是 P5，形态不同 → 不再审旧图，精力放在 P5 难例。
+- **RG0 进 VER4**（用户定：待审 500 张也纳入，重复通道和噪声图不纳入）：82 张改到 queue `noisy`（上述 6 个视野 + 单张噪声 > 15；规则写在 `RG0/meta.json`，旧清单 `items_before_noisy.csv`）。
+  `export_labels.py`：meta 的 `use_unreviewed: true` 时没审的 review 图按自动框导出（品红疑似漏标不导出），queue `duplicate`、`noisy` 一律跳过。
+  导出 `label_sessions/RG0_export` 657 张（auto 172、审过 41、没审 444）→ 复制到 VER4 `training/`（16-bit 在 `extra/RG0_16bit`），1971 个文件 md5 全对；
+  manifest 来源 `old_RG0_auto / _reviewed / _unreviewed`，旧 manifest 备份 `manifest_before_RG0.csv`，README 已更新。VER4 training 现在 1176 张（neuron 4680、glia 2195），val 不变。
+- **标注 UI 改版**（用户要求）：所有按钮都有快捷键并写在按钮上。Q / W = 鼠标下的框（鼠标不在图上时为选中的框）设为 neuron / glia，空白处加框；1 / 2 = 加 neuron / glia 模式；
+  E / D / Delete 删框；左右键换层，Z 回到标注层；B 或按钮“Hide boxes”一键隐藏框；C 自动对比度、F 全范围、T 切换每张自动、[ ] 明暗；其余不变（Enter、S、X、U、A、, . J）。
+  橙色 = 这张图是为哪个难例裁的。meta 里 `order: items` 时按 items.csv 顺序打开，`auto_contrast: false` 时默认不每张自动对比度。
+- **P5 难例 session**（`src/training/prep_hardmine.py`，只读原始数据）：`F:/Fengyi/label_sessions/hardmine_01`（本地 SSD；审完能用的图才导出到 Y:）。
+  600 个候选 → 599 张（1 张含 2 个候选），每样本 50（FF11 49），2.4 GB，11 分钟；预标注 5419 框，每张中位 8。
+  每样本 glia 5 类（dn_glia、glia_minority、mixed_class、glia_ate_neuron、tile_conflict）各 9 个 + random 5 个，12 样本共 600 个（seed 20261222）。
+  从 YOLO 当时看的那张原图裁：best detection 的那一层和曝光（fused 的 GFP 取胜出曝光的 raw 检测），raw tile 坐标，512 px，居中、碰边内移不补黑；
+  图存原始 16-bit 不拉伸；前后各 3 层存 stack 只供查看；low/high = 整层 [::4, ::4] 的 0.1/99.9 百分位（同推理的 normalize_for_detection），只用于导出 8-bit PNG 和 UI 的 Full range。
+  预标注 = 该层该曝光 2_2d_filtered 的所有框（可见 ≥ 30%），红色；难例本身橙色。试裁 14 张：与原图逐像素一致，框都落在细胞上；不少 dn_glia 是组织边缘亮带 / 碎片（难负例）。
+  导出：只有答了 correct / edited 的图（X 排除、S 不确定、没打开的都不导出），以后导出到 `Y:/Fengyi/MADM_training/detection_training/new_MADMdata/08`。
+- 测试：`test_label_session` 19 个通过（新增 export 的 unreviewed / noisy、难例的裁图位置、抽样顺序、框裁切）；UI 在试验 session 上用 napari 键绑定逐个测过（隐藏窗口）。
+
+### 2026-12-23 `hardmine_01` 前 201 张审完的结论；剩下 398 张按可疑程度重排
+
+- **已审 201 张**（全是 dn_glia 108、glia_minority 93，因为按 items 顺序）：edited 101、exclude 98、unsure 2、correct 0。
+  修改共加框 463（neuron 357、glia 85）、删 97、改类 37 → 主要错误是 **neuron 漏检**，不是 glia 判错。
+  dn_glia 选进训练集 69%（74/108），glia_minority 只 29%（27/93）。难例框本身被删 / 改类的 42 张全部选进；难例框保持不变的 157 张有 62% 被排除。
+- 能预测“会被选进训练集”的特征：track 短（z_extent ≤ 2：约 75% 被选进，> 2：约 27%）、score_max 低（< 0.24：88%）、图里没被框住的 neuron 大小亮点多（DoG 计数）、预标注框多。
+  亮度 / 噪声 / 饱和度、glia 突起团计数基本没用。
+- **重排**：用 5 个特征（短 track、log score、log 亮点数、log 突起团数、log 预标注框数）做 logistic 回归，按样本留一交叉验证 AUC 0.78；
+  在已审图上，看前 50 / 100 / 150 张就能拿到 45 / 72 / 89 张（共 103 张）被选进的图，以及 44% / 79% / 92% 的改动。
+  剩下 398 张（mixed_class 108、glia_ate_neuron 108、tile_conflict 108、random 59、glia_minority 15）**在各类内按 p 排名，再按排名百分位交错**，
+  因为模型只见过 dn_glia / glia_minority，这样每类最可疑的都在前面。前 200 张的平均 p = 0.70，后 198 张 0.27。
+  `items.csv` 里已审的图不动，没审的按新顺序，`reasons` 前面加了 `suspect k/398 (p=…)`；原顺序 `items_before_rank.csv`，排名表 `suspect_rank.csv`，脚本在 `rank_scripts/`。
+  标注窗口要重开才会用新顺序。建议：先审前约 100 张，看各类实际被选进的比例，再决定是否继续。
+- **改成以 DN glia 为重点**（用户：排除的图基本是检测正确的；neuron 已补了不少，现在重点看 DN glia）。
+  已审图里带 dn_glia 标记的 147 张：难例框被删 30、改成 neuron 10、不变 106 → DN glia 的错误主要是**不是细胞**（短 track 的碎片 / 亮带），其次是 neuron 判成 glia。
+  短 track（≤ 2 层）47% 错，长 track 6% 错。只用 DN 图拟合“难例框错”的 logistic（短 track、log score、log 亮点数、log 预标注框数、log 难例框边长），按样本留一 AUC 0.86（只用短 track 0.76）。
+  `items.csv` 重排：没审的图里带 dn_glia 标记的 158 张在前（按 p 从高到低），其余 240 张在后；`reasons` 前缀 `DN k/398 (p=…)` / `other …`。
+  上一版顺序 `items_before_dnrank.csv`，排名 `suspect_rank_dn.csv`。剩下 DN 图预计只有约 26 张难例框是错的（p > 0.4 的 23 张，前 50 张约 19 张）。
+- **已审图的修改类型**（edited 101 张）：补 neuron 365（56 张图）、补 glia 87（40 张）、删 glia 75（46 张，67 个在 dn_glia 图，32 个是难例框本身）、
+  glia 改 neuron 26（18 张，FW8 占 9，几乎都是 RFP / GFP2）、改大小 29、删 neuron 17、neuron 改 glia 8。漏标 glia 现有特征预测不了。
+- **定下的审图顺序**（用户同意；`items.csv` 已改，上一版 `items_before_plan.csv`，清单 `review_plan.csv`，`reasons` 前缀 `step …`）：
+  1. DN 图 p_dn 前 50 张（第 1–50 张）；2. mixed_class、glia_ate_neuron、tile_conflict 各 10 张（按 p_use 取，三类交错，第 51–80 张），
+  看类别错误多不多再决定这三类要不要继续；3. 其余 DN 图 101 张；4. 其他 217 张。
+
+### 2026-12-23 只含 DN glia 的难例 session `hardmine_02`
+
+- **打分**：用 hardmine_01 已审的 147 张 DN 图，只用 track 自己的特征拟合“难例框错”（删 / 改类）：短 track（≤ 2 层）、log score_max、log side_med；
+  按样本留一 AUC 0.845（加 rep_mean 到 0.875，但亮度跨样本 / 曝光不可比，没用）。系数 b −1.51、short 0.86、lscore −1.02、lside 0.31（标准化后）。
+- **候选**（`X:/Fengyi/TSC/hardmine/03_dn_candidates`，脚本 `dn2cands.py`、`dn2fit.py`、`order2.py` 同目录，`run.json` 有参数）：
+  01 / 02 的 `tracks/*.csv.gz` 里所有 f_dn_glia 的 track，去掉训练用的 tile（同 mine_candidates 的 exclude）、hardmine_01 候选池里的细胞；每个细胞只取一次；
+  只从 p ≥ 0.3 里按 p 加权抽，每样本 25、每 tile 最多 2，共 300（seed 20261223）。平均 p 0.60（hardmine_01 的 DN 图约 0.28），99% 是短 track，score 中位 0.18。
+  - 全部样本里 p ≥ 0.3 的 DN glia 细胞占四到五成（batch4_sample4 / 5 超过一半）→ Stage 4 的 DN glia 计数里可能有不少短 track 碎片，审完再确认。
+- **Session** `F:/Fengyi/label_sessions/hardmine_02`（`prep_hardmine --per-stratum 25 --random 0`，379 s，1.2 GB）：300 张，每张 1 个难例（橙色），预标注中位 5 框。
+  `items.csv` 按样本内 p 排名交错（每轮 12 个样本各一张，轮内 p 从高到低），`reasons` 前缀 `DN k/300 (p_dn=…)`；prep 的原顺序 `items_prep_order.csv`。
+  抽看 12 张：橙框多在组织边缘亮带、碎片、空背景或贴 tile 边。
+  打开：`python -m src.training.label_app F:/Fengyi/label_sessions/hardmine_02`。
+- **hardmine_01 第二批结果**（12-23 15:54–16:31，按 review_plan 的第 1–61 张）：edited 37、exclude 23、correct 1。
+  - 第 1 步 DN 50 张：edited 32、exclude 17；难例框删 12、改 neuron 8（另有 1 张 step 2 的 DN 图），共 20/51 = 39%，打分预计 19.4 → **总体错误率估得准**，
+    但在这 50 张内部排序没区分力（AUC 0.51：都是短 track、低分，特征范围太窄）。修改：补 neuron 97、补 glia 25、删 glia 15、glia 改 neuron 8、删 neuron 9、neuron 改 glia 3。
+  - 第 2 步已看 11/30：glia_ate_neuron 4 张 edited 3（2 张难例改 neuron）；mixed_class 4 张 edited 2（1 改 neuron、1 删）；tile_conflict 3 张全部 exclude。
+
+### 2026-12-24 `hardmine_01` 改过的图加进 VER4；打开 `hardmine_02`
+
+- `hardmine_01` 当前进度：edited 138、exclude 121、unsure 2、correct 1、没审 337。
+- 导出 `F:/Fengyi/label_sessions/hardmine_01_export_20261224`（139 张：edited 138 + correct 1）；用户要的是改过的图 → **只把 edited 138 张**复制到 VER4 `training/`，
+  改名 `hardmine01_k…_0`（`hardmine_02` 也用 k 编号，避免重名），16-bit 在 `extra/hardmine01_16bit`，414 个文件 md5 全对；
+  manifest 来源 `hardmine01_edited`，旧 manifest 备份 `manifest_before_hardmine01.csv`，README 已更新。VER4 training 现在 1314 张（neuron 5972、glia 2546），val 不变。
+- 打开 `hardmine_02` 标注窗口（300 张 DN glia 难例）。
+
+### 2026-12-28 `hardmine_02` 改过的图和 new_MADMdata 04 / 07 加进 VER4
+
+- `hardmine_02` 300 张全部审完：edited 172、exclude 128。导出 `F:/Fengyi/label_sessions/hardmine_02_export_20261228`（172 张，neuron 1053、glia 363），
+  复制到 VER4 `training/`，改名 `hardmine02_k…_0`，16-bit 在 `extra/hardmine02_16bit`；manifest 来源 `hardmine02_edited`。
+- new_MADMdata 里不在 VER3 的文件夹（12-21 查过：03、04、07）：
+  - 04（TSC8 / TSC10）：有 label 的 18 张加入（neuron 207、glia 123），没有 label 的 3 张不加。来源 `new_MADMdata_04`，文件名 `new04_…`。
+  - 07（T70 两个 tile）：标注在 zip 里（模型框 + 用户手动补框，txt 第一列是通道 C1，已去掉），有 zip 的 7 张加入（neuron 144、glia 35），
+    没有 zip 的 2 张 crop 不加。来源 `new_MADMdata_07`，文件名 `new07_…`。
+  - 04 / 07 的 PNG 按每张 crop 的 0.1 / 99.9 百分位转 8-bit（同 `normalize_crops_to_png.py`，VER3 自己的图也这样做）；16-bit 原 crop 在 `extra/new_MADMdata_16bit`。
+  - 03 不加：tsc11 tile 295000_306000 的 31 张整层图没有 label；唯一的 label `NCre_1.txt`（837 neuron、4 glia）对应 `NCre_1.tif`，
+    是 P30 NCre_MADM_5077 的 8-bit RGB 图，不属于训练 / 评估划分里的样本。
+  - 这 6 个 tile 在 VER4（含 val）和两个 hardmine session 里都没有出现。
+- 591 个文件 md5 全对；旧 manifest 备份 `manifest_before_hardmine02.csv`，README 已更新。抽 2 张画框核对位置正确。
+  **VER4 training 现在 1511 张（neuron 7376、glia 3067）**，val 不变（155 张，470 / 528）。
+- 同日（用户定）：03 不加。VER4 里 hardmine01 / hardmine02 共 310 张 PNG 改用每张 crop 的 0.1 / 99.9 百分位，用 `extra/hardmine0*_16bit` 重新生成
+  （label 不变；F: 上的导出仍是整层百分位版本，`export_labels.py` 没改）。`new_MADMdata/04/images` 里没有 label 的 3 张已删除（现在 18 图 18 label）。
+  VER4 README 重写（各来源张数 / 框数表、8-bit 转换方式）。
+- `export_labels.py` 加 `--levels crop|item`，**默认 crop**：16-bit patch 按自己的 0.1 / 99.9 百分位转 8-bit（四舍五入，同 `normalize_crops_to_png.py`；碰边补 0 的 patch 只用图像部分算；
+  全平的 patch 退回 item 的 low/high）；`item` = 旧做法（整层 low/high）。8-bit 图始终用 item 的 low/high。manifest 新增 `levels`、`low`、`high` 列。
+  用新默认重导 hardmine_02，172 张与 VER4 里的 PNG 逐像素一致。`test_label_session` 20 个通过（新增 test_levels）。
+
+### 2026-12-28 对照训练集 VER5（VER4 去掉 RG0 未审 444 张）
+
+- `Y:/Fengyi/MADM_training/Fengyi_trainingData/VER5`：从 VER4 只复制（VER4 不动），去掉 source = `old_RG0_unreviewed` 的 444 张（png、txt、`extra/RG0_16bit` 的 tif），3195 个文件 md5 全对。
+- training 1067 张（neuron 4901、glia 2635，glia 占框 35.0%；VER4 是 1511 张、7376 / 3067、29.4%），val 与 VER4 相同（155 张）。
+  manifest 去掉 444 行；`data.yaml` 的 path 改成 VER5；README 写了与 VER4 的区别和原因（未审 RG0 的 glia 突起团常没标，与现行规则冲突）。VER4 README 加了指向 VER5 的说明。
+- 用途：VER4 / VER5 各训一个模型，在评估样本上比较，看未审 RG0 是帮忙（neuron 多）还是有害（突起团被当背景）。评估样本的 GT 还没做（在讨论直接做 3D blind GT）。
+
+### 2026-12-28 评估样本 3D blind GT：抽块方案定稿 + FF6 试抽
+
+- **用户定的方案**：评估样本先用 FF6、FW2、FW7、tsc12q、DT47、EMX/FF_28T1、NKX/FW_66T4（tsc18 先不纳入：配准重新摆位过，查不了区）。
+  块 256×256×12 层（四周多显示 32 px / 3 层，只看不计分）；每个 tile z 方向首尾各排除 50 层（常是黑色填充 / 组织表面）。
+  有配准的样本：皮层（CTXpl 去掉嗅球 507 / 151 / 1016，块内占比 ≥ 0.5）占 70%，其余 30%；EGFR 还没配准 → 不分区，按细胞密度抽。
+  标注：一个细胞只标一个框，标在细胞中心最清楚的一层；被块边缘切得只剩一点（中心在块外）的不标。
+- **`sample_blocks.py` 改动**（不在任何 hash 列表里）：
+  - 去掉旧的"有 track 4 块 + 空块 1 块、按深度分段"抽法（它按 train6 的检出选块，比较新模型会偏）。
+  - 新抽法：每层（region / other，或无配准时 all）内按 (tile, z, y, x) 排序做**系统 PPS 抽样**，权重 = (该 tile 每块的 track 数) ^ `--density-power`（默认 0.5；
+    最低取中位数的 1/4，保证每块都有机会）。只用 tile 级密度，不看某块有没有 track。每块的入样概率写进 block.json，评分时按 1/概率加权回整个样本。
+  - 新参数 `--z-margin 50`、`--region-share 0.7`、`--density-power 0.5`；默认 `--n-blocks 10`、`--guard-z 3`、`--min-region-frac 0.5`（区分 region / other，不再是筛选）。
+  - 每块多导出 `pred_members.csv`（track 每层的框）；session 的 `review_mode: blind`，`review_app` 打开时自动 blind；blind 块在标为 reviewed 之前看不到、也不能复制 pipeline 框。
+- **评分规则（`common.py`、`confusion.py`）**：一对一匹配；GT 层在 track 的 z 范围 ±1 层内，且在 track 离 GT 层最近的那层上，GT 中心落在 track 框里或 track 框中心落在 GT 框里，就算同一个细胞
+  （glia 的整团大框对小 track 框也能配上）。断成两段的 track 多出的一段算 FP，两个细胞连成一个 track 少的那个算 FN。
+  块边缘：没配上的 track 如果越出计分区的上 / 下面、且中间层离该面 ≤ 1 层，不算 FP（它的中心可能在块外，那里不标）。加权估计用入样概率。
+- 测试：`test_validation_gt3d` 17 个通过（新增 PPS 入样概率与模拟频率一致、tile 权重下限、z 边缘排除、逐层框匹配、大框匹配、z 边缘的 track、入样概率加权）；
+  `test_validation_coloc`、`test_label_session`、`test_checkpoint_code_lists` 通过。
+- **FF6 试抽**（PC 上跑 8 分钟，`X:/Fengyi/TSC/validation/gt3d_pilot_FF6`，106 MB，seed 20261228，配准 `DeMBA_P5_narrow_patch_fix`）：
+  每 tile 5×5×41 个候选块（601 层去掉首尾 50）。GFP：皮层 4789 块、其他 6962 块；RFP 相近。train6 平均每块 track 数：皮层 14.9（GFP）/ 13.1（RFP），其他 1.7 / 1.9。
+  每通道抽 10 块（皮层 7 + 其他 3）：计分区内 train6 track 皮层 7 块共 78（GFP）/ 82（RFP），其他 3 块共 2 / 3（6 块里 4 块为 0）。
+  → 每样本两通道约 165 个细胞（按 train6 估），7 个样本约 1100 个；"其他"那 30% 的块几乎没有细胞，标得快但对细胞数贡献很小。
+  抽看 3 块画框：track 框落在细胞上，计分框、外围都对。
+- 打开标注：`python -m src.validation.review_app X:/Fengyi/TSC/validation/gt3d_pilot_FF6`。
+- 下一步：用户试标 FF6，看界面和每块用时；再定每样本块数，以及"其他"区要不要降比例；然后生成其余 6 个样本的 session（EGFR 3 个不加 `--registration`）。
+
+### 2026-12-29 3D GT 标注界面：跳过块 + GFP 双曝光并排显示
+
+- **跳过块**（`review_app.py`）：侧栏新按钮 "Skip block (cannot be judged)"，选或填原因（图像差 / 失焦 / 组织破损 / 伪影），
+  `review.json` 记 `status: skipped`、`skip_reason`、`skipped` 时间，跳到下一块；再点 "Un-skip" 恢复。列表显示 `[skip]`，打开时从第一个既没审完也没跳过的块开始。
+  对话框写明：**细胞少 / 没有细胞不是跳过的理由**（空块用来量 FP，应标 reviewed）。
+- `confusion.py`：skipped 块永远不计分（`--include-unreviewed` 也不算），`summary.json` 的 `skipped_blocks` 带原因，终端打印被跳过的块数。
+  加权估计里被跳过的块按同层其他块补回（`n_sampled / reviewed`），即假设跳过与检测好坏无关。
+- **双曝光**：有 `image2.tif` 的块（GFP + GFP2，同一 tile 同一批层，坐标一致）默认用 napari grid 并排显示：左边 GFP 是要标的 GT 层，
+  右边 GFP2 只作参考，显示同一套 GT 框的只读副本（每次修改后同步）、自己的计分框和 pipeline 框（跟 `v` 一起开关）；两边 z 同步、各自对比度。
+  在任一边画 / 点都写进左边的 GT（napari 按各自 viewbox 换算到同一坐标）。快捷键 `e` 切换并排 / 单图。RFP 块不变。
+- 测试：`test_validation_gt3d` 17 个通过（confusion CLI 加了 skipped 不计分的检查），`test_checkpoint_code_lists` 通过。
+  用 FF6 试抽的两块副本实际开窗测过：加框、副本同步、改类别、`e` 切换、跳过、切块、计分。不在任何 hash 列表里。

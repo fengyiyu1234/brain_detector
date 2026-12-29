@@ -3,7 +3,8 @@
     python -m src.validation.confusion <session> [<session> ...] --out <folder>
 
 Pools any number of sample sessions. Only blocks marked "reviewed" are scored
-(unless --include-unreviewed). Per channel and for all channels together it writes:
+(unless --include-unreviewed); skipped blocks never are.
+Per channel and for all channels together it writes:
 
   confusion_<scope>.csv / .png   rows GT (neuron, glia, no cell), columns pipeline
                                  (neuron, glia, not detected); counts
@@ -18,7 +19,8 @@ Pools any number of sample sessions. Only blocks marked "reviewed" are scored
   summary.json                   inputs and parameters
 
 Edit-mode blocks are scored from the edits (kept box = TP, deleted = FP, drawn = FN);
-blind-mode blocks are matched by position (--z-tol, --dist-frac, --min-radius-px).
+blind-mode blocks are matched by position (see src/validation/common.py; --z-tol, and
+--dist-frac / --min-radius-px for sessions without per-layer track boxes).
 """
 from __future__ import annotations
 
@@ -54,8 +56,11 @@ def collect(sessions: list[str], include_unreviewed: bool, params: dict):
             block_id = entry["block_id"]
             review = load_review(session_dir, block_id)
             gt = load_gt(session_dir, block_id)
-            if gt is None or (review.get("status") != "reviewed" and not include_unreviewed):
-                skipped.append(f"{sample}/{block_id} ({review.get('status', 'todo')})")
+            if gt is None or review.get("status") == "skipped" or (
+                    review.get("status") != "reviewed" and not include_unreviewed):
+                status = review.get("status", "todo")
+                reason = f": {review.get('skip_reason')}" if status == "skipped" else ""
+                skipped.append(f"{sample}/{block_id} ({status}{reason})")
                 continue
             meta = load_block_meta(session_dir, block_id)
             tracks = load_pred_tracks(session_dir, block_id)
@@ -66,7 +71,8 @@ def collect(sessions: list[str], include_unreviewed: bool, params: dict):
             key = (sample, meta["channel"], stratum)
             info = dict(sample=sample, channel=meta["channel"], block_id=block_id, stratum=stratum,
                         mode=mode, n_candidates=strata.get(stratum, {}).get("n_candidates"), key=key,
-                        matrix=confusion(rows))
+                        n_sampled=strata.get(stratum, {}).get("n_sampled"),
+                        inclusion_prob=meta.get("inclusion_prob"), matrix=confusion(rows))
             blocks.append(info)
             for row in rows:
                 outcomes.append(dict(sample=sample, channel=meta["channel"], block_id=block_id,
@@ -86,13 +92,23 @@ def collect(sessions: list[str], include_unreviewed: bool, params: dict):
 
 
 def stratum_weights(blocks: list[dict]) -> dict:
-    """Weight per block = stratum size / reviewed blocks of the stratum (1 when sizes are unknown)."""
+    """Weight per block, to estimate the whole sample.
+
+    Blocks with an inclusion probability (PPS sampling): 1 / probability, scaled up by
+    sampled / reviewed blocks of the stratum. Older sessions: stratum size / reviewed blocks
+    of the stratum (1 when sizes are unknown)."""
     reviewed = defaultdict(int)
     for block in blocks:
         reviewed[block["key"]] += 1
-    return {block["block_id"] + "|" + block["sample"]:
-            (block["n_candidates"] / reviewed[block["key"]]) if block["n_candidates"] else 1.0
-            for block in blocks}
+    out = {}
+    for block in blocks:
+        key = block["block_id"] + "|" + block["sample"]
+        if block.get("inclusion_prob"):
+            scale = (block["n_sampled"] or reviewed[block["key"]]) / reviewed[block["key"]]
+            out[key] = scale / block["inclusion_prob"]
+        else:
+            out[key] = (block["n_candidates"] / reviewed[block["key"]]) if block["n_candidates"] else 1.0
+    return out
 
 
 def bootstrap(blocks: list[dict], n_boot: int, seed: int) -> dict:
@@ -219,7 +235,9 @@ def main(argv=None):
         bootstrap=args.bootstrap, seed=args.seed, labels=list(LABELS), n_blocks_scored=len(blocks),
         modes=sorted({b["mode"] for b in blocks}), skipped_blocks=skipped))
     if skipped:
-        print(f"[confusion] skipped {len(skipped)} blocks not marked reviewed (see summary.json)")
+        by_reviewer = sum("(skipped" in s for s in skipped)
+        print(f"[confusion] left out {len(skipped)} blocks not marked reviewed, {by_reviewer} of them "
+              "skipped by the reviewer as not judgeable (see summary.json)")
     print(f"[confusion] written to {out}")
 
 

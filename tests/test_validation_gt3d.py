@@ -10,7 +10,8 @@ import pandas as pd
 from src.validation import common
 from src.validation.common import confusion, gt_from_predictions, metrics_from_confusion, score_block
 from src.validation.confusion import main as confusion_main
-from src.validation.sample_blocks import StackIndex, block_grid, choose_blocks, count_in_blocks
+from src.validation.confusion import stratum_weights
+from src.validation.sample_blocks import StackIndex, block_grid, count_in_blocks, pps_systematic, tile_weights
 
 INNER = dict(x0=10, x1=110, y0=10, y1=110, z0=2, z1=8)
 
@@ -73,6 +74,26 @@ class BlindModeTest(unittest.TestCase):
         self.assertEqual(outcome_counts(rows), sorted([
             ("neuron", "neuron"), ("neuron", "none"), ("none", "glia"), ("glia", "neuron")]))
 
+    def test_member_box_matching(self):
+        t = track("t1", "glia", 50, 50, 4, 2, 6)
+        t["members"] = [(2, 40, 40, 60, 60), (4, 70, 70, 90, 90), (6, 40, 40, 60, 60)]
+        gt_far = [cell("b1", "glia", 50, 50, 4)]             # middle box is elsewhere on layer 4
+        self.assertEqual(outcome_counts(score_block(gt_far, [t], INNER, "blind")),
+                         [("glia", "none"), ("none", "glia")])
+        gt_near = [cell("b1", "glia", 80, 80, 4)]
+        self.assertEqual(outcome_counts(score_block(gt_near, [t], INNER, "blind")), [("glia", "glia")])
+        big = [cell("b1", "glia", 75, 75, 4, size=60)]       # big tuft box holds the track's centre
+        t["members"] = [(4, 85, 85, 95, 95)]
+        self.assertEqual(outcome_counts(score_block(big, [t], INNER, "blind")), [("glia", "glia")])
+
+    def test_unmatched_track_at_z_edge_not_counted(self):
+        edge = track("t1", "neuron", 50, 50, 2, 0, 4)        # runs out of the box below, middle on z0
+        deep = track("t2", "neuron", 80, 80, 3, 0, 4)        # middle 1 layer in: z_tol 1 -> edge too
+        inner = track("t3", "neuron", 30, 30, 2, 2, 3)       # starts at z0 but does not leave the box
+        rows = score_block([], [edge, deep, inner], INNER, "blind")
+        self.assertEqual([r["track_id"] for r in rows], ["t3"])
+        self.assertEqual(len(score_block([], [edge, deep, inner], INNER, "edit")), 3)
+
     def test_one_to_one(self):
         tracks = [track("t1", "neuron", 50, 50, 4), track("t2", "neuron", 54, 50, 4)]
         gt = [cell("b1", "neuron", 52, 50, 4)]
@@ -98,6 +119,15 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(mat[2, 0], 1)
 
 
+class WeightTest(unittest.TestCase):
+    def test_inclusion_weights(self):
+        blocks = [dict(block_id=f"b{i}", sample="S", key=("S", "RFP", "region"), n_candidates=100,
+                       n_sampled=4, inclusion_prob=p) for i, p in enumerate([0.1, 0.05, 0.2])]
+        w = stratum_weights(blocks)       # 3 of 4 sampled blocks reviewed
+        self.assertAlmostEqual(w["b0|S"], (4 / 3) / 0.1)
+        self.assertAlmostEqual(w["b1|S"], (4 / 3) / 0.05)
+
+
 class SamplingTest(unittest.TestCase):
     params = dict(block_xy=100, block_z=10, core_safety_px=10)
 
@@ -112,13 +142,33 @@ class SamplingTest(unittest.TestCase):
         counts = count_in_blocks([150, 250, 50, 150], [150, 150, 150, 250], [5, 15, 5, 5], grid, self.params)
         self.assertEqual(dict(counts), {(0, 100, 100): 1, (10, 100, 200): 1, (0, 200, 100): 1})
 
-    def test_one_block_per_depth_bin(self):
-        candidates = [dict(tile="t", z0=z, y0=0, x0=x) for z in range(0, 100, 10) for x in range(5)]
-        picked, strata = choose_blocks(candidates, 4, np.random.default_rng(0))
-        self.assertEqual(len(picked), 4)
-        self.assertEqual(sorted(p["depth_bin"] for p in picked), [0, 1, 2, 3])
-        self.assertEqual(sum(s["n_candidates"] for s in strata), len(candidates))
-        self.assertEqual(choose_blocks(candidates, 0, np.random.default_rng(0)), ([], []))
+    def test_z_margin(self):
+        grid = block_grid((200, 1000, 1000), (150, 150), dict(self.params, z_margin=50))
+        self.assertEqual(grid["z"][0], 50)
+        self.assertLessEqual(grid["z"][-1] + 10, 150)
+
+    def test_pps_inclusion_probabilities(self):
+        w = np.array([1.0] * 20 + [4.0] * 5 + [100.0])
+        chosen, pi = pps_systematic(w, 6, np.random.default_rng(0))
+        self.assertEqual(len(chosen), 6)
+        self.assertEqual(len(set(chosen.tolist())), 6)
+        self.assertEqual(pi[-1], 1.0)                       # heavy block taken for sure
+        self.assertAlmostEqual(pi.sum(), 6)
+        self.assertAlmostEqual(pi[20] / pi[0], 4)
+        counts = np.zeros(len(w))
+        for seed in range(4000):
+            counts[pps_systematic(w, 6, np.random.default_rng(seed))[0]] += 1
+        np.testing.assert_allclose(counts / 4000, pi, atol=0.03)
+        self.assertEqual(len(pps_systematic(w, 0, np.random.default_rng(0))[0]), 0)
+        self.assertEqual(len(pps_systematic(w[:3], 5, np.random.default_rng(0))[0]), 3)
+
+    def test_tile_weights_floor(self):
+        c = ([dict(tile="a", n_tracks=8)] * 2 + [dict(tile="b", n_tracks=2)] * 2
+             + [dict(tile="c", n_tracks=0)] * 2)
+        w = tile_weights(c, 0.5)
+        self.assertAlmostEqual(w["a"]["weight"], 8 ** 0.5)
+        self.assertAlmostEqual(w["c"]["weight"], (0.25 * 5) ** 0.5)   # floor: quarter of median 5
+        self.assertEqual(tile_weights(c, 0.0)["c"]["weight"], 1.0)
 
     def test_slice_index_by_name_and_raw_z(self):
         with tempfile.TemporaryDirectory() as root:
@@ -166,6 +216,15 @@ class EndToEndTest(unittest.TestCase):
             with open(os.path.join(out, "summary.json")) as handle:
                 self.assertEqual(len(json.load(handle)["skipped_blocks"]), 1)
             self.assertTrue(os.path.isfile(os.path.join(out, "confusion_RFP.png")))
+            # skipped: never scored
+            common.save_review(session, "RFP_02", {"status": "skipped", "mode": "edit",
+                                                   "skip_reason": "poor image quality"})
+            confusion_main([session, "--out", out, "--bootstrap", "50", "--include-unreviewed"])
+            with open(os.path.join(out, "metrics.csv"), newline="") as handle:
+                metrics = {r["estimate"]: r for r in csv.DictReader(handle)}
+            self.assertEqual(float(metrics["pooled"]["tp"]), 1)
+            with open(os.path.join(out, "summary.json")) as handle:
+                self.assertIn("poor image quality", json.load(handle)["skipped_blocks"][0])
 
 
 if __name__ == "__main__":

@@ -7,16 +7,21 @@ A review session (one sample) is a self-contained folder written by ``src.valida
     blocks/<block_id>/image.tif         uint16 crop (Z, Y, X) of the channel's raw tile
     blocks/<block_id>/image2.tif        second exposure crop (double-exposure channels only)
     blocks/<block_id>/pred_tracks.csv   one row per Stage 3 track: box on its middle layer
+    blocks/<block_id>/pred_members.csv  every layer's box of those tracks (track_id, z, box)
     blocks/<block_id>/gt_cells.csv      written by the review GUI
     blocks/<block_id>/review.json       written by the review GUI
 
 All coordinates inside a session are crop-local pixels (x, y) and crop-local slice
 indices (z), so the folder can be opened from any machine.
 
-Each cell is shown and annotated as one box on one layer (its middle layer).
-Scoring in "edit" mode (GT made by correcting the predictions) needs no matching:
+Each cell is shown and annotated as one box on one layer (the layer where its centre is
+clearest). Scoring in "edit" mode (GT made by correcting the predictions) needs no matching:
 a kept prediction is a TP, a deleted one an FP, a drawn box an FN. "blind" mode (GT
-drawn from scratch) matches GT and predictions geometrically.
+drawn from scratch) matches GT and predictions geometrically, one to one: a GT box and a
+track are the same cell when the GT layer is within the track's z range +- z_tol and, on
+the track's layer nearest the GT layer, the GT centre lies in the track's box or the
+track box's centre lies in the GT box (sessions without pred_members.csv fall back to
+the middle-layer box and a centre distance).
 """
 from __future__ import annotations
 
@@ -33,6 +38,7 @@ LABELS = CLASSES + ("none",)
 GT_COLUMNS = ["cell_id", "class", "x1", "y1", "x2", "y2", "z", "origin", "source_track_id",
               "uncertain"]
 TRACK_COLUMNS = ["track_id", "class", "x1", "y1", "x2", "y2", "z", "z_min", "z_max", "n_members"]
+MEMBER_COLUMNS = ["track_id", "z", "x1", "y1", "x2", "y2"]
 MATCH_DEFAULTS = {"z_tol": 1, "dist_frac": 0.5, "min_radius_px": 4.0}
 
 
@@ -95,6 +101,14 @@ def load_pred_tracks(session_dir: str, block_id: str) -> list[dict]:
             row[key] = float(row[key])
         for key in ("z", "z_min", "z_max", "n_members"):
             row[key] = int(float(row[key]))
+    members = read_rows(os.path.join(block_dir(session_dir, block_id), "pred_members.csv"))
+    if members:
+        by_track = {}
+        for m in members:
+            by_track.setdefault(m["track_id"], []).append(
+                (int(float(m["z"])), float(m["x1"]), float(m["y1"]), float(m["x2"]), float(m["y2"])))
+        for row in rows:
+            row["members"] = sorted(by_track.get(row["track_id"], []))
     return rows
 
 
@@ -155,6 +169,18 @@ def _pair_cost(gt: dict, pred: dict, params: dict) -> float | None:
     if not pred["z_min"] - params["z_tol"] <= gt["z"] <= pred["z_max"] + params["z_tol"]:
         return None
     gx, gy, _ = box_center(gt)
+    if pred.get("members"):
+        # the track's box on its layer nearest the GT layer
+        z, x1, y1, x2, y2 = min(pred["members"], key=lambda m: (abs(m[0] - gt["z"]), m[0]))
+        if abs(z - gt["z"]) > params["z_tol"]:
+            return None
+        px, py = (x1 + x2) / 2, (y1 + y2) / 2
+        gt_in_track = x1 <= gx <= x2 and y1 <= gy <= y2
+        track_in_gt = gt["x1"] <= px <= gt["x2"] and gt["y1"] <= py <= gt["y2"]
+        if not (gt_in_track or track_in_gt):
+            return None
+        scale = max(gt["x2"] - gt["x1"], gt["y2"] - gt["y1"], x2 - x1, y2 - y1, 1.0)
+        return math.hypot(gx - px, gy - py) / scale
     px, py, _ = box_center(pred)
     size = ((gt["x2"] - gt["x1"]) + (gt["y2"] - gt["y1"])) / 2
     radius = max(params["min_radius_px"], params["dist_frac"] * size)
@@ -198,6 +224,13 @@ def match_cells(gt: list[dict], pred: list[dict], mode: str,
     return sorted((int(i), int(j)) for i, j in zip(rows, cols) if cost[i, j] < big)
 
 
+def at_z_edge(track: dict, inner: dict, z_tol: int) -> bool:
+    """Does the track run out of the scoring box in z with its middle layer within z_tol of
+    that face? Its cell's centre may then lie outside the box, where nothing is drawn."""
+    return ((track["z_min"] < inner["z0"] and track["z"] - inner["z0"] < z_tol + 1)
+            or (track["z_max"] >= inner["z1"] and inner["z1"] - 1 - track["z"] < z_tol + 1))
+
+
 def score_block(gt: list[dict], pred: list[dict], inner: dict, mode: str,
                 params: dict | None = None) -> list[dict]:
     """Outcome rows for one block: only cells whose centre is in the scoring box.
@@ -205,7 +238,10 @@ def score_block(gt: list[dict], pred: list[dict], inner: dict, mode: str,
     gt_class / pred_class use 'none' for "no cell" / "not detected". A pair counts when
     the GT centre is inside the scoring box. A GT cell marked uncertain is a don't-care:
     its matched track is not counted and an unmatched uncertain cell is not a miss.
+    Blind mode: an unmatched track at the z edge of the box (see at_z_edge) is not
+    counted as a false detection, since only cells centred inside the box are drawn.
     """
+    z_tol = {**MATCH_DEFAULTS, **(params or {})}["z_tol"]
     pairs = match_cells(gt, pred, mode, params)
     out = []
     matched_gt = {i for i, _ in pairs}
@@ -220,6 +256,8 @@ def score_block(gt: list[dict], pred: list[dict], inner: dict, mode: str,
             out.append(dict(gt_class=g["class"], pred_class="none", gt_id=g["cell_id"], track_id=""))
     for j, p in enumerate(pred):
         if j not in matched_pred and inside(p, inner):
+            if mode == "blind" and at_z_edge(p, inner, z_tol):
+                continue
             out.append(dict(gt_class="none", pred_class=p["class"], gt_id="", track_id=p["track_id"]))
     return out
 

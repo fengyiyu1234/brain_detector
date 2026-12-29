@@ -1,23 +1,31 @@
 """Step 1 of the 3D ground-truth workflow: sample review blocks from one sample.
 
-For each MADM (soma) channel, picks ``--n-blocks`` blocks (default 5 of
+For each MADM (soma) channel, picks ``--n-blocks`` blocks (default 10 of
 256 x 256 px x 12 layers) inside the non-overlapping core of the tiles, among
-blocks that contain tissue (judged from a nuclear channel). MADM labelling is
-sparse, so blocks are drawn from two strata: blocks with at least one track of the
-channel (default 4, one per depth bin, random within the bin) and blocks with none
-(default 1, to check for cells missed where nothing was detected). Stratum sizes
-are stored so metrics can be weighted back to the whole sample. Each block is exported with the
-channel's own raw image crop and its Stage 3 tracks mapped back to that raw tile
-(via detection ids), so neither channel alignment nor stitching enters the review.
+blocks that contain tissue (judged from a nuclear channel), leaving out the first and
+last ``--z-margin`` slices of each tile (often blank padding or the tissue surface).
+
+Sampling: with --regions, blocks are split into the region stratum (>= --min-region-frac
+of the block in the region) and the rest, and --region-share of the blocks come from the
+region (1.0 = region only). Within a stratum blocks are drawn by systematic PPS over
+(tile, z, y, x) order, with a weight that grows with the tile's density of the channel's
+tracks (``--density-power``; 0 = equal chance). MADM labelling is sparse, so this puts
+more blocks where cells are, while every block keeps a known chance; its inclusion
+probability is stored so metrics can be weighted back to the whole sample. Sampling sees
+only tile-level track density, never which blocks have tracks.
+
+Each block is exported with the channel's own raw image crop and its Stage 3 tracks
+mapped back to that raw tile (via detection ids; middle-layer box in pred_tracks.csv,
+every layer's box in pred_members.csv), so neither channel alignment nor stitching
+enters the review. Review is blind (drawn from scratch) by default.
 
     python -m src.validation.sample_blocks --config config/TSC2/config_TSC_FF6.json
 
-Region mode (only blocks with >= --min-region-frac of their volume in a brain region,
-from a Registration_ants run; see src/validation/atlas.py for the coordinates):
+Region strata (from a Registration_ants run; see src/validation/atlas.py for the coordinates):
 
     python -m src.validation.sample_blocks --config config/TSC2/config_TSC_FF6.json \
         --registration X:/Fengyi/TSC/registration_results/TSC_FF6/DeMBA_P5_narrow_patch_fix \
-        --regions CTXpl --exclude-regions 507 151 1016
+        --regions CTXpl --exclude-regions 507 151 1016 --region-share 0.7
 
 Then review on a PC:  python -m src.validation.review_app <session folder>
 and score:            python -m src.validation.confusion <session folder> [...]
@@ -41,7 +49,8 @@ if ROOT not in sys.path:
 from src.config.loader import load_config, require_resolved_result_dir
 from src.validation.atlas import (Ontology, RegionSpec, RegistrationRun, localize_config_paths,
                                   region_fraction)
-from src.validation.common import (TRACK_COLUMNS, base_class, now_iso, write_json, write_rows)
+from src.validation.common import (MEMBER_COLUMNS, TRACK_COLUMNS, base_class, now_iso, write_json,
+                                   write_rows)
 
 DEFAULT_ONTOLOGY = "Y:/Fengyi/Registration_ants/atlas/DeMBA/CCF_v3_ontology.json"
 
@@ -142,11 +151,12 @@ def fused_winners(result_dir: str, tile: str, ch: str) -> dict:
 
 
 def tile_tracks(result_dir: str, tile: str, ch: str, second_id: str | None,
-                members: pd.DataFrame, classes: dict, stacks: StackIndex) -> pd.DataFrame:
-    """One row per track with members in this tile: its box on the middle layer, raw tile frame."""
+                members: pd.DataFrame, classes: dict, stacks: StackIndex) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Tracks with members in this tile, raw tile frame: one row per track (its box on the
+    middle layer) and one row per member (track_id, z, box)."""
     sub = members[members["tile_name"] == tile]
     if sub.empty:
-        return pd.DataFrame(columns=TRACK_COLUMNS)
+        return pd.DataFrame(columns=TRACK_COLUMNS), pd.DataFrame(columns=MEMBER_COLUMNS)
     raw = raw_detections(result_dir, tile, [ch] + ([second_id] if second_id else []))
     winners = fused_winners(result_dir, tile, ch)
     raw_id = sub["detection_id"].map(lambda d: winners.get(d, d))
@@ -168,7 +178,7 @@ def tile_tracks(result_dir: str, tile: str, ch: str, second_id: str | None,
         out.append(dict(track_id=track_id, **{"class": base_class(classes[track_id])},
                         x1=best["x1"], y1=best["y1"], x2=best["x2"], y2=best["y2"],
                         z=int(best["z"]), z_min=z_min, z_max=z_max, n_members=len(group)))
-    return pd.DataFrame(out, columns=TRACK_COLUMNS)
+    return pd.DataFrame(out, columns=TRACK_COLUMNS), rows[MEMBER_COLUMNS]
 
 
 class BlockPlacer:
@@ -218,7 +228,8 @@ class BlockPlacer:
 # ── Block grid and sampling ─────────────────────────────────────────────────
 
 def block_grid(shape, overlap, params) -> dict:
-    """Non-overlapping scoring blocks inside the tile core (the part no neighbour covers)."""
+    """Non-overlapping scoring blocks inside the tile core (the part no neighbour covers),
+    without the first and last z_margin slices."""
     nz, height, width = shape
     size, size_z, margin = params["block_xy"], params["block_z"], params["core_safety_px"]
     grid = {}
@@ -227,7 +238,8 @@ def block_grid(shape, overlap, params) -> dict:
         count = max(0, (hi - lo) // size)
         start = lo + ((hi - lo) - count * size) // 2
         grid[axis] = [start + k * size for k in range(count)]
-    grid["z"] = list(range(0, nz - size_z + 1, size_z))
+    margin_z = params.get("z_margin", 0)
+    grid["z"] = list(range(margin_z, nz - margin_z - size_z + 1, size_z))
     return grid
 
 
@@ -247,34 +259,53 @@ def count_in_blocks(cx, cy, cz, grid, params) -> dict:
     return counts
 
 
-def choose_blocks(candidates: list[dict], n_blocks: int, rng: np.random.Generator) -> tuple[list[dict], list]:
-    """One block per depth bin (equal-width bins over the candidates' z range), random within the bin.
+def pps_systematic(weights, n: int, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    """Systematic sampling with probability proportional to weight, in the given order.
 
-    Bins with no candidate give their pick to a random remaining candidate.
+    Returns (chosen indices, inclusion probability of every candidate). Candidates whose
+    probability would exceed 1 are taken for sure and the rest is drawn among the others.
     """
-    if n_blocks <= 0:
-        return [], []
-    if len(candidates) <= n_blocks:
-        return list(candidates), []
-    z = np.array([c["z0"] for c in candidates], dtype=float)
-    edges = np.linspace(z.min(), z.max() + 1e-9, n_blocks + 1)
-    bins = np.clip(np.digitize(z, edges[1:-1]), 0, n_blocks - 1)
-    chosen = []
-    for b in range(n_blocks):
-        members = np.flatnonzero(bins == b)
-        if members.size:
-            chosen.append(int(rng.choice(members)))
-    rest = [i for i in range(len(candidates)) if i not in chosen]
-    while len(chosen) < n_blocks and rest:
-        chosen.append(rest.pop(int(rng.integers(len(rest)))))
-    strata = [dict(bin=b, z_from=float(edges[b]), z_to=float(edges[b + 1]),
-                   n_candidates=int((bins == b).sum())) for b in range(n_blocks)]
-    picked = []
-    for i in chosen:
-        block = dict(candidates[i])
-        block["depth_bin"] = int(bins[i])
-        picked.append(block)
-    return sorted(picked, key=lambda c: c["z0"]), strata
+    w = np.asarray(weights, dtype=float)
+    if np.any(w <= 0):
+        raise ValueError("weights must be positive")
+    pi = np.zeros(len(w))
+    if n <= 0 or not len(w):
+        return np.array([], dtype=int), pi
+    if n >= len(w):
+        return np.arange(len(w)), np.ones(len(w))
+    sure = np.zeros(len(w), bool)
+    while True:
+        rest = ~sure
+        p = (n - sure.sum()) * w / w[rest].sum()
+        new = rest & (p >= 1)
+        if not new.any():
+            break
+        sure |= new
+    pi[sure] = 1.0
+    rest = np.flatnonzero(~sure)
+    k = n - int(sure.sum())
+    chosen = list(np.flatnonzero(sure))
+    if k > 0:
+        pi[rest] = k * w[rest] / w[rest].sum()
+        edges = np.cumsum(pi[rest])
+        points = rng.uniform(0, 1) + np.arange(k)
+        chosen += rest[np.searchsorted(edges, points, side="right")].tolist()
+    return np.array(sorted(chosen), dtype=int), pi
+
+
+def tile_weights(candidates: list[dict], power: float) -> dict:
+    """Sampling weight per tile: (tracks per candidate block in the tile) ** power.
+
+    Tiles with few tracks get a floor of a quarter of the median density, so every block
+    keeps a chance."""
+    tracks, blocks = defaultdict(int), defaultdict(int)
+    for c in candidates:
+        tracks[c["tile"]] += c["n_tracks"]
+        blocks[c["tile"]] += 1
+    density = {t: tracks[t] / blocks[t] for t in blocks}
+    positive = [d for d in density.values() if d > 0]
+    floor = 0.25 * float(np.median(positive)) if positive else 1.0
+    return {t: dict(density=d, weight=max(d, floor) ** power) for t, d in density.items()}
 
 
 # ── Export ──────────────────────────────────────────────────────────────────
@@ -305,15 +336,17 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True, help="Sample config used for the pipeline run")
     parser.add_argument("--channels", nargs="+", help="Channels to sample (default: all active soma channels)")
-    parser.add_argument("--n-blocks", type=int, default=5, help="Blocks per channel")
-    parser.add_argument("--n-empty", type=int, default=1,
-                        help="How many of them are drawn from tissue blocks with no track of the channel "
-                             "(checks for cells missed where nothing was detected); the rest come from "
-                             "blocks with tracks, one per depth bin")
+    parser.add_argument("--n-blocks", type=int, default=10, help="Blocks per channel")
+    parser.add_argument("--z-margin", type=int, default=50,
+                        help="Slices left out at each end of a tile's stack")
+    parser.add_argument("--density-power", type=float, default=0.5,
+                        help="Block weight = (tile's tracks per block) ** this (0 = equal chance)")
+    parser.add_argument("--region-share", type=float, default=0.7,
+                        help="With --regions: share of the blocks drawn from the region (1 = region only)")
     parser.add_argument("--block-xy", type=int, default=256, help="Scoring block size in x and y (px)")
     parser.add_argument("--block-z", type=int, default=12, help="Scoring block depth (layers)")
     parser.add_argument("--guard-xy", type=int, default=32, help="Context shown around the block (px)")
-    parser.add_argument("--guard-z", type=int, default=4, help="Context layers above and below the block")
+    parser.add_argument("--guard-z", type=int, default=3, help="Context layers above and below the block")
     parser.add_argument("--core-safety-px", type=int, default=48,
                         help="Extra margin inside the tile overlap (channel shifts, seam offsets)")
     parser.add_argument("--tissue-channel", default="auto",
@@ -325,8 +358,8 @@ def parse_args(argv=None):
     parser.add_argument("--regions", nargs="+", default=[],
                         help="Only blocks inside these structures (CCF ids or acronyms, subtrees included)")
     parser.add_argument("--exclude-regions", nargs="+", default=[], help="Structures removed from --regions")
-    parser.add_argument("--min-region-frac", type=float, default=0.8,
-                        help="Share of a block's volume that must lie in the region")
+    parser.add_argument("--min-region-frac", type=float, default=0.5,
+                        help="Share of a block's volume in the region for it to count as a region block")
     parser.add_argument("--ontology", default=DEFAULT_ONTOLOGY, help="CCF ontology JSON (for --regions)")
     parser.add_argument("--sample-name", help="Name stored in the session (default: result folder's parent)")
     parser.add_argument("--out", help="Session folder (default: <pATHRESULT>/gt3d/session_<date>)")
@@ -349,7 +382,12 @@ def main(argv=None):
         if not args.registration:
             raise SystemExit("--regions needs --registration")
         registration = RegistrationRun(args.registration, config)
+    if not 0 <= args.region_share <= 1:
+        raise SystemExit("--region-share must be between 0 and 1")
     params = dict(n_blocks=args.n_blocks, block_xy=args.block_xy, block_z=args.block_z,
+                  z_margin=args.z_margin, density_power=args.density_power,
+                  region_share=None if spec.whole else args.region_share, sampling="pps_systematic",
+                  review_mode="blind",
                   guard_xy=args.guard_xy, guard_z=args.guard_z, core_safety_px=args.core_safety_px,
                   tissue_channel=tissue, tissue_min=args.tissue_min, seed=args.seed,
                   region=spec.describe(), min_region_frac=args.min_region_frac if not spec.whole else None,
@@ -399,12 +437,13 @@ def main(argv=None):
         second_id = routing[ch].get("second_intensity_id") if routing[ch].get("double_exposure") else None
         second_stack = (StackIndex(config["paths"][routing[ch]["second_intensity_dir_key"]])
                         if second_id else None)
-        tracks_by_tile = {tile: tile_tracks(result_dir, tile, ch, second_id, members, classes, stacks[ch])
-                          for tile in tiles}
+        tracks_by_tile, members_by_tile = {}, {}
+        for tile in tiles:
+            tracks_by_tile[tile], members_by_tile[tile] = tile_tracks(
+                result_dir, tile, ch, second_id, members, classes, stacks[ch])
 
         placer = BlockPlacer(config, result_dir, ch, stacks[ch]) if registration else None
-        n_outside = 0
-        with_cells, empty = [], []
+        candidates = []
         for tile in tiles:
             tracks = tracks_by_tile[tile]
             track_counts = count_in_blocks((tracks["x1"] + tracks["x2"]) / 2,
@@ -415,30 +454,35 @@ def main(argv=None):
                         n_tissue = tissue_counts.get(tile, {}).get((z0, y0, x0), 0)
                         if tissue != "none" and n_tissue < args.tissue_min:
                             continue
-                        n_tracks = track_counts.get((z0, y0, x0), 0)
-                        block = dict(tile=tile, z0=z0, y0=y0, x0=x0, tissue_count=n_tissue, n_tracks=n_tracks)
+                        block = dict(tile=tile, z0=z0, y0=y0, x0=x0, tissue_count=n_tissue,
+                                     n_tracks=track_counts.get((z0, y0, x0), 0), stratum="all")
                         if placer is not None:
                             share = region_fraction(registration, spec, placer.global_box(
                                 tile, z0, y0, x0, args.block_xy, args.block_z))
-                            if share < args.min_region_frac:
-                                n_outside += 1
-                                continue
                             block["region_fraction"] = round(share, 3)
-                        (with_cells if n_tracks else empty).append(block)
-        n_empty = min(args.n_empty, args.n_blocks, len(empty))
-        picked, strata = choose_blocks(with_cells, args.n_blocks - n_empty, rng)
-        for block in picked:
-            block["stratum"] = "cells"
-        for i in sorted(rng.choice(len(empty), size=n_empty, replace=False).tolist()) if n_empty else []:
-            picked.append(dict(empty[i], stratum="empty", depth_bin=None))
+                            block["stratum"] = "region" if share >= args.min_region_frac else "other"
+                        candidates.append(block)
+        weights = tile_weights(candidates, args.density_power)
         if placer is not None:
-            print(f"[gt3d] {ch}: {n_outside} tissue blocks dropped, < {args.min_region_frac:.0%} in {spec.label}")
-        print(f"[gt3d] {ch}: {len(with_cells)} tissue blocks with tracks, {len(empty)} without; "
-              f"sampled {len(picked) - n_empty} + {n_empty}")
-        session["channels"][ch] = dict(
-            strata={"cells": dict(n_candidates=len(with_cells), n_sampled=len(picked) - n_empty),
-                    "empty": dict(n_candidates=len(empty), n_sampled=n_empty)},
-            depth_bins=strata)
+            n_region = int(round(args.n_blocks * args.region_share))
+            allocation = {"region": n_region, "other": args.n_blocks - n_region}
+        else:
+            allocation = {"all": args.n_blocks}
+        picked, strata = [], {}
+        for s_index, (name, n_wanted) in enumerate(allocation.items()):
+            pool = sorted((c for c in candidates if c["stratum"] == name),
+                          key=lambda c: (c["tile"], c["z0"], c["y0"], c["x0"]))
+            w = [weights[c["tile"]]["weight"] for c in pool]
+            chosen, pi = pps_systematic(w, min(n_wanted, len(pool)),
+                                        np.random.default_rng([args.seed, ch_index, s_index]))
+            for i in chosen:
+                picked.append(dict(pool[i], inclusion_prob=float(pi[i]),
+                                   tile_density=round(weights[pool[i]["tile"]]["density"], 3)))
+            strata[name] = dict(n_candidates=len(pool), n_sampled=int(len(chosen)), n_wanted=n_wanted,
+                                n_candidate_tracks=int(sum(c["n_tracks"] for c in pool)))
+            print(f"[gt3d] {ch}: stratum {name}: {len(pool)} tissue blocks, sampled {len(chosen)}")
+        picked.sort(key=lambda c: (c["stratum"] != "region", c["tile"], c["z0"]))
+        session["channels"][ch] = dict(strata=strata, tile_weights=weights)
 
         cache, cache2 = {}, {}
         for k, block in enumerate(picked):
@@ -472,6 +516,14 @@ def main(argv=None):
             for key in ("z", "z_min", "z_max"):
                 sel[key] -= cz0
             write_rows(os.path.join(folder, "pred_tracks.csv"), TRACK_COLUMNS, sel.to_dict("records"))
+            mem = members_by_tile[tile]
+            mem = mem[mem["track_id"].isin(set(sel["track_id"]))].copy()
+            for key in ("x1", "x2"):
+                mem[key] -= cx0
+            for key in ("y1", "y2"):
+                mem[key] -= cy0
+            mem["z"] -= cz0
+            write_rows(os.path.join(folder, "pred_members.csv"), MEMBER_COLUMNS, mem.to_dict("records"))
 
             inner = dict(x0=block["x0"] - cx0, x1=block["x0"] + args.block_xy - cx0,
                          y0=block["y0"] - cy0, y1=block["y0"] + args.block_xy - cy0,
@@ -482,15 +534,15 @@ def main(argv=None):
                            & (sy < inner["y1"]) & (sel["z"] >= inner["z0"]) & (sel["z"] < inner["z1"])).sum())
             meta = dict(block_id=block_id, sample=sample, channel=ch, tile=tile,
                         origin=dict(x=cx0, y=cy0, z=cz0), shape=[cz1 - cz0, cy1 - cy0, cx1 - cx0],
-                        inner=inner, stratum=block["stratum"], depth_bin=block.get("depth_bin"),
-                        region_fraction=block.get("region_fraction"),
+                        inner=inner, stratum=block["stratum"], inclusion_prob=block["inclusion_prob"],
+                        tile_density=block["tile_density"], region_fraction=block.get("region_fraction"),
                         tissue_count=block["tissue_count"],
                         n_tracks_in_scoring_box=n_inner, image_dir=os.path.dirname(files[0]),
                         slice_files=[os.path.basename(f) for f in files[cz0:cz1]],
                         second_exposure=second_id)
             write_json(os.path.join(folder, "block.json"), meta)
             session["blocks"].append(dict(block_id=block_id, channel=ch, stratum=block["stratum"],
-                                          depth_bin=block.get("depth_bin")))
+                                          inclusion_prob=block["inclusion_prob"]))
             print(f"[gt3d]   {block_id}: {n_inner} tracks in scoring box, {len(sel)} shown")
         write_json(os.path.join(out, "session.json"), session)
     print(f"[gt3d] session written to {out}")
