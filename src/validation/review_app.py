@@ -8,20 +8,28 @@ default for sessions whose session.json asks for it), blocks not started yet beg
 and the pipeline layer is hidden.
 
 Keys (also listed in the side panel):
-  n / g      selected boxes -> neuron / glia (nothing selected: class for new boxes)
+  z / x      draw neuron / glia boxes by dragging (a plain click adds nothing); stays
+             on until the same key again (then select mode: move / resize)
+  right click  the box under the mouse: neuron <-> glia
+  Return     mark the block reviewed and go to the next one
   u          toggle "uncertain" (excluded from scoring) on selected boxes
   c          copy the pipeline box under the mouse into the ground truth
   v          show / hide the pipeline layer
   , / .      previous / next block
-  e          two-exposure blocks (GFP + GFP2): side by side on / off
-  r          (napari) draw a rectangle on the current layer = add a missed cell
+  e          two-exposure blocks (GFP + GFP2): overlap <-> side by side
+  [ / ]      darker / brighter (annotated image)
   Delete     (napari) delete selected boxes = false detection
 
 Move or resize a box instead of deleting and redrawing it: a kept box stays linked to
 its track. Annotations are saved after every change.
 
-Two-exposure blocks: annotate on the left, the right one is a reference with a
-read-only copy of the boxes.
+Two-exposure blocks open overlapped (1st green, 2nd magenta). The 2nd exposure is only a
+reference: side by side, annotate on the left; the right panel shows display copies of the
+scoring box and boxes, which exist only in that view.
+
+Contrast panel (display only, image files never change): black / white level in the
+image's own 16-bit units and gamma, one set per exposure; auto, full range, darker /
+brighter. "Auto contrast on every block" off keeps the levels when changing blocks.
 
 "Skip block": bad image, not scored. Few or no cells is not a reason to skip.
 """
@@ -40,13 +48,16 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import napari
-from qtpy.QtWidgets import (QHBoxLayout, QInputDialog, QLabel, QListWidget, QMessageBox,
-                            QPushButton, QVBoxLayout, QWidget)
+from qtpy.QtCore import Qt, QTimer
+from qtpy.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QListWidget,
+                            QMessageBox, QPushButton, QVBoxLayout, QWidget)
+from superqt import QLabeledDoubleSlider, QLabeledRangeSlider
 
 from src.validation.common import (block_dir, gt_from_predictions, inside, load_block_meta,
                                    load_gt, load_pred_tracks, load_review, load_session, now_iso,
                                    save_gt, save_review)
 
+MIN_SIDE = 6.0     # a drawn box smaller than this was a click: dropped
 COLORS = {"neuron": (0.2, 0.8, 1.0, 1.0), "glia": (1.0, 0.6, 0.1, 1.0), "uncertain": (1.0, 0.2, 1.0, 1.0)}
 STATUS_MARK = {"reviewed": "[done]", "in_progress": "[....]", "todo": "[    ]", "skipped": "[skip]"}
 FINISHED = ("reviewed", "skipped")
@@ -54,14 +65,17 @@ SKIP_REASONS = ["poor image quality", "out of focus / blurred", "tissue damaged 
                 "artefact (bubble, debris, stitching)"]
 SKIP_PROMPT = ("Why can this block not be judged?\n"
                "(Few or no cells is NOT a reason: mark such a block reviewed.)")
-HELP = ("n / g : selected -> neuron / glia\n"
-        "        (none selected: class of new boxes)\n"
+HELP = ("z / x : draw neuron / glia boxes (drag)\n"
+        "        same key again: stop (move/resize)\n"
+        "right click : box neuron <-> glia\n"
+        "Return : mark reviewed, next block\n"
         "u : toggle uncertain (not scored)\n"
         "c : copy pipeline box under mouse\n"
         "v : show / hide pipeline boxes\n"
         ", / . : previous / next block\n"
-        "e : 2nd exposure side by side on / off\n"
-        "r : draw box (missed cell)\n"
+        "e : 2 exposures overlap <-> side by side\n"
+        "[ / ] : darker / brighter\n"
+        "hold Space : pan;  s / 6 : select / pan mode\n"
         "Delete : remove selected (false detection)\n"
         "Move/resize boxes; do not delete and redraw.\n"
         "Yellow square = scoring box: cells whose centre\n"
@@ -76,8 +90,139 @@ def cell_color(cell) -> tuple:
     return COLORS["uncertain"] if cell["uncertain"] else COLORS[cell["class"]]
 
 
+def plain_float(value) -> str:
+    """A float without scientific notation: 1123.94, 6373, 0.000123."""
+    value = float(value)
+    if not np.isfinite(value):
+        return str(value)
+    if value == 0 or abs(value) >= 1:
+        return np.format_float_positional(value, precision=2, trim="-")
+    return np.format_float_positional(value, precision=3, fractional=False, trim="-")
+
+
+def no_scientific_notation():
+    """napari prints floats with '.3g' (1123.9 -> '1.12e+03') in the status bar and the
+    contrast-limit messages, and superqt slider labels switch to '7e+04' when a label is
+    narrower than the digits; use plain numbers in both (napari's own sliders included)."""
+    import napari.layers.intensity_mixin as intensity_mixin
+    import napari.utils.status_messages as status_messages
+    from superqt.sliders._labeled import SliderLabel
+    status_messages.format_float = plain_float
+    intensity_mixin.format_float = plain_float
+
+    def format_value(label, value):
+        decimals = label.decimals()
+        return f"{float(value):.{decimals}f}" if decimals >= 0 else plain_float(value)
+
+    SliderLabel._format_value = format_value
+
+
+def auto_levels(data: np.ndarray) -> tuple[float, float]:
+    """1st / 99.7th percentile of the block's unsaturated pixels. Saturated pixels (dtype
+    maximum, up to 60 % of some GFP blocks) are left out: they show white at any level.
+    No tissue mask (unlike label_app): with bright cells, "> 5 % of the 99th percentile"
+    called half the tissue background and put the black level above the median."""
+    values = data.ravel()
+    if np.issubdtype(data.dtype, np.integer):
+        unsaturated = values[values < np.iinfo(data.dtype).max]
+        values = unsaturated if unsaturated.size > 1000 else values
+    low, high = np.percentile(values, (1, 99.7))
+    return float(low), float(high)
+
+
+class ContrastControl:
+    """Display-only black / white level and gamma for one image layer, in the image's units."""
+
+    def __init__(self, title: str):
+        self.layer = None
+        self.levels = None          # kept between blocks when auto is off
+        self.group = QGroupBox(title)
+        box = QVBoxLayout(self.group)
+        self.range_slider = QLabeledRangeSlider(Qt.Orientation.Horizontal)
+        self.range_slider.setRange(0, 65535)
+        self.gamma_slider = QLabeledDoubleSlider(Qt.Orientation.Horizontal)
+        self.gamma_slider.setRange(0.2, 2.0)
+        self.gamma_slider.setValue(1.0)
+        self.range_slider.valueChanged.connect(lambda _v: self._apply())
+        self.gamma_slider.valueChanged.connect(lambda _v: self._apply())
+        self.span = QLabel()
+        box.addWidget(QLabel("black / white level"))
+        box.addWidget(self.range_slider)
+        box.addWidget(self.span)
+        box.addWidget(QLabel("gamma (lower = dim parts brighter)"))
+        box.addWidget(self.gamma_slider)
+        row = QHBoxLayout()
+        for text, action in (("Darker", lambda: self.brighten(1 / 1.25)),
+                             ("Brighter", lambda: self.brighten(1.25)),
+                             ("Auto", self.auto), ("Full range", self.full)):
+            button = QPushButton(text)
+            button.clicked.connect(lambda _checked=False, action=action: action())
+            row.addWidget(button)
+        box.addLayout(row)
+
+    def attach(self, layer, auto: bool):
+        """Show a new block's image: auto levels, or the previous ones within its range."""
+        self.layer = None
+        data = layer.data
+        self.lo, self.hi = int(data.min()), int(max(data.max(), data.min() + 1))
+        self.range_slider.setRange(0, self.hi)
+        self.span.setText(f"block min {self.lo}, max {self.hi}")
+        layer.contrast_limits_range = (0.0, float(self.hi))
+        self.layer = layer
+        layer.events.contrast_limits.connect(self._from_layer)
+        layer.events.gamma.connect(self._from_layer)
+        if auto or self.levels is None:
+            self.auto()
+        else:
+            self.set_levels(*self.levels)
+
+    def set_levels(self, low, high):
+        low = int(np.clip(round(low), 0, self.range_slider.maximum() - 1))
+        high = int(np.clip(round(high), low + 1, self.range_slider.maximum()))
+        self.range_slider.setValue((low, high))
+        self._apply()
+
+    def _apply(self):
+        if self.layer is None:
+            return
+        low, high = self.range_slider.value()
+        self.levels = (low, high)
+        limits = (float(low), float(max(high, low + 1)))
+        if tuple(self.layer.contrast_limits) != limits:
+            self.layer.contrast_limits = limits
+        if self.layer.gamma != float(self.gamma_slider.value()):
+            self.layer.gamma = float(self.gamma_slider.value())
+
+    def _from_layer(self, _event=None):
+        """napari's own layer controls changed the levels: show the numbers here too."""
+        if self.layer is None:
+            return
+        low, high = self.layer.contrast_limits
+        for widget, value in ((self.range_slider, (int(round(low)), int(round(high)))),
+                              (self.gamma_slider, float(self.layer.gamma))):
+            if widget.value() != value:
+                widget.blockSignals(True)
+                widget.setValue(value)
+                widget.blockSignals(False)
+        self.levels = self.range_slider.value()
+
+    def auto(self):
+        if self.layer is not None:
+            self.set_levels(*auto_levels(self.layer.data))
+
+    def full(self):
+        if self.layer is not None:
+            self.gamma_slider.setValue(1.0)
+            self.set_levels(self.lo, self.hi)
+
+    def brighten(self, factor):
+        low, high = self.range_slider.value()
+        self.set_levels(low, low + max((high - low) / factor, 2))
+
+
 class ReviewApp:
     def __init__(self, session_dir: str, blind: bool):
+        no_scientific_notation()
         self.session_dir = session_dir
         self.session = load_session(session_dir)
         # sessions written by sample_blocks since 2026-12-28 ask for blind review
@@ -85,16 +230,21 @@ class ReviewApp:
         self.block_ids = [b["block_id"] for b in self.session["blocks"]]
         if not self.block_ids:
             raise SystemExit("Session has no blocks")
-        self.default_class = "neuron"
+        self.default_class = "neuron"       # class of newly drawn boxes
+        self.adding = False                 # z / x drawing mode on
+        self._redraw_pending = False
         self.cells: list[dict] = []
         self.next_id = 0
         self._syncing = False
         self.gt_layer = self.pred_layer = None
-        self.reference_layers: list = []    # 2nd exposure: image, box, pipeline, GT copy
-        self.side_by_side = True
+        self.image2_layer = None            # 2nd exposure (reference only)
+        self.side_layers: list = []         # side by side only: box, pipeline, GT copies on the 2nd
+        self.view_mode = "overlap"          # or "side" (two-exposure blocks)
         self.viewer = napari.Viewer(title=f"3D ground truth - {self.session.get('sample', '')}")
         self._build_panel()
+        self._build_contrast()
         self._bind_keys(self.viewer)
+        self.viewer.mouse_drag_callbacks.append(self._on_right_click)
         self.viewer.dims.events.current_step.connect(lambda event: self._update_overlay())
         start = next((i for i, b in enumerate(self.block_ids)
                       if load_review(session_dir, b).get("status") not in FINISHED), 0)
@@ -135,6 +285,20 @@ class ReviewApp:
         layout.addStretch()
         self.viewer.window.add_dock_widget(panel, name="Ground truth", area="right")
 
+    def _build_contrast(self):
+        """Display only: the block images on disk are never changed."""
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        self.contrast = ContrastControl("Contrast")
+        self.contrast2 = ContrastControl("Contrast: 2nd exposure (reference)")
+        self.auto_check = QCheckBox("Auto contrast on every block")
+        self.auto_check.setChecked(True)
+        layout.addWidget(self.contrast.group)
+        layout.addWidget(self.contrast2.group)
+        layout.addWidget(self.auto_check)
+        layout.addStretch()
+        self.viewer.window.add_dock_widget(panel, name="Contrast (display only)", area="right")
+
     def _refresh_panel(self):
         self.block_list.blockSignals(True)
         self.block_list.clear()
@@ -156,12 +320,16 @@ class ReviewApp:
             + f"<br>in scoring box: {scored_gt} GT cells, {scored_pred} pipeline tracks"
             + (f"<br>left: <b>{meta['channel']}</b> (annotate), right: "
                f"<b>{meta.get('second_exposure')}</b> (reference)"
-               if self.reference_layers and self.viewer.grid.enabled else ""))
+               if self.image2_layer is not None and self.view_mode == "side" else "")
+            + (f"<br>overlap: <b>{meta['channel']}</b> green, <b>{meta.get('second_exposure')}</b> magenta"
+               if self.image2_layer is not None and self.view_mode == "overlap" else ""))
         self.reviewed_button.setText("Mark NOT reviewed" if review.get("status") == "reviewed"
                                      else "Mark reviewed and go to next")
         self.skip_button.setText("Un-skip this block" if review.get("status") == "skipped"
                                  else "Skip block (cannot be judged)")
-        self.default_label.setText(f"New boxes: <b>{self.default_class}</b>")
+        self.default_label.setText(
+            f"Drawing <b>{self.default_class}</b> boxes ({'z' if self.default_class == 'neuron' else 'x'}"
+            " again to stop)" if self.adding else "Drawing off (z = neuron, x = glia)")
 
     def _update_overlay(self):
         if self.gt_layer is None:
@@ -199,11 +367,11 @@ class ReviewApp:
         self._build_layers()
         self._refresh_panel()
 
-    def _add_image(self, path: str, name: str, visible: bool = True):
+    def _add_image(self, path: str, name: str, control: ContrastControl):
         image = tifffile.imread(path)
-        low, high = np.percentile(image, [1, 99.8])
-        return self.viewer.add_image(image, name=name, colormap="gray", visible=visible,
-                                     contrast_limits=(float(low), float(max(high, low + 1))))
+        layer = self.viewer.add_image(image, name=name, colormap="gray")
+        control.attach(layer, auto=self.auto_check.isChecked())
+        return layer
 
     def _add_scoring_box(self, name: str, visible: bool = True):
         inner = self.meta["inner"]
@@ -222,14 +390,16 @@ class ReviewApp:
         return pred
 
     def _build_layers(self):
-        self.gt_layer = self.pred_layer = None
-        self.reference_layers = []
+        self.gt_layer = self.pred_layer = self.image2_layer = None
+        self.side_layers = []
         self.viewer.grid.enabled = False
         self.viewer.layers.clear()
         folder = block_dir(self.session_dir, self.meta["block_id"])
         inner = self.meta["inner"]
         # left panel (layers 0-3)
-        self._add_image(os.path.join(folder, "image.tif"), self.meta["channel"])
+        self.image_layer = self._add_image(os.path.join(folder, "image.tif"), self.meta["channel"],
+                                           self.contrast)
+        self.contrast.group.setTitle(f"Contrast: {self.meta['channel']} (annotate)")
         self._add_scoring_box("scoring box")
         self.pred_layer = self._add_pred("pipeline (read-only)", visible=False)
 
@@ -243,38 +413,30 @@ class ReviewApp:
         self._syncing = False
         self.gt_layer = gt
 
-        # right panel (layers 4-7): 2nd exposure, same tile and layers
+        # 2nd exposure, same tile and layers: a reference image only
         second = os.path.join(folder, "image2.tif")
+        self.contrast2.group.setVisible(os.path.isfile(second))
         if os.path.isfile(second):
             name = self.meta.get("second_exposure") or "2nd exposure"
-            show = self.side_by_side
-            self.reference_layers = [
-                self._add_image(second, f"{name} (reference)", visible=show),
-                self._add_scoring_box(f"scoring box ({name})", visible=show),
-                self._add_pred(f"pipeline ({name}, read-only)", visible=False),
-                self.viewer.add_shapes(
-                    None, ndim=3, shape_type="rectangle", face_color="transparent", edge_width=2,
-                    name=f"ground truth ({name}, read-only copy)", visible=show,
-                    features=pd.DataFrame({"cell_id": [], "label": []}, dtype=object),
-                    text={"string": "{label}", "size": 9, "color": "white", "anchor": "upper_left"})]
-            self.reference_layers[3].editable = False
-            self._update_mirror()
-            self.viewer.grid.stride = 4
-            self.viewer.grid.shape = (1, 2)
-            self.viewer.grid.enabled = show
+            self.image2_layer = self._add_image(second, f"{name} (reference)", self.contrast2)
+            self.contrast2.group.setTitle(f"Contrast: {name} (reference)")
+            self._arrange()
 
         gt.events.data.connect(self._on_data)
+        gt.events.mode.connect(self._on_mode)
         self._bind_keys(gt)
         self.viewer.layers.selection.active = gt
+        if self.adding:
+            gt.mode = "add_rectangle"
         self.viewer.dims.set_current_step(0, (inner["z0"] + inner["z1"]) // 2)
         self.viewer.reset_view()
         self._update_overlay()
 
     def _update_mirror(self):
-        """GT boxes -> read-only copy on the 2nd exposure."""
-        if len(self.reference_layers) < 4:
+        """GT boxes -> read-only copy on the 2nd exposure (side by side only)."""
+        if not self.side_layers:
             return
-        mirror = self.reference_layers[3]
+        mirror = self.side_layers[2]
         mirror.data = [self._cell_rectangle(c) for c in self.cells]
         mirror.features = self._features()
         if self.cells:
@@ -284,15 +446,49 @@ class ReviewApp:
             refresh_text()
         mirror.refresh()
 
+    def _add_side_layers(self):
+        """Display copies for the right panel; napari's grid needs 4 layers in each panel."""
+        name = self.meta.get("second_exposure") or "2nd exposure"
+        mirror = self.viewer.add_shapes(
+            None, ndim=3, shape_type="rectangle", face_color="transparent", edge_width=2,
+            name=f"ground truth (copy on {name})",
+            features=pd.DataFrame({"cell_id": [], "label": []}, dtype=object),
+            text={"string": "{label}", "size": 9, "color": "white", "anchor": "upper_left"})
+        mirror.editable = False
+        self.side_layers = [self._add_scoring_box(f"scoring box (copy on {name})"),
+                            self._add_pred(f"pipeline (copy on {name})", self.pred_layer.visible),
+                            mirror]
+        self._update_mirror()
+
+    def _arrange(self):
+        """Overlap: both images under the GT in one view, no copies. Side: grid, 4 layers per panel."""
+        image2 = self.image2_layer
+        side = self.view_mode == "side"
+        if side and not self.side_layers:
+            self._add_side_layers()
+        elif not side and self.side_layers:
+            for layer in self.side_layers:
+                self.viewer.layers.remove(layer)
+            self.side_layers = []
+        top = [l for l in self.viewer.layers
+               if l not in (self.image_layer, image2, *self.side_layers)]
+        order = ([self.image_layer, *top, image2, *self.side_layers] if side
+                 else [self.image_layer, image2, *top])
+        for target, layer in enumerate(order):          # every move is backwards
+            self.viewer.layers.move(self.viewer.layers.index(layer), target)
+        self.image_layer.colormap = "gray" if side else "green"
+        image2.colormap = "gray" if side else "magenta"
+        image2.blending = "translucent" if side else "additive"
+        self.viewer.grid.stride = 4
+        self.viewer.grid.shape = (1, 2)
+        self.viewer.grid.enabled = side
+
     def toggle_side_by_side(self):
-        if not self.reference_layers:
+        if self.image2_layer is None:
             self.viewer.status = "This block has no second exposure"
             return
-        self.side_by_side = not self.side_by_side
-        image, box, pred, mirror = self.reference_layers
-        image.visible = box.visible = mirror.visible = self.side_by_side
-        pred.visible = self.side_by_side and self.pred_layer.visible
-        self.viewer.grid.enabled = self.side_by_side
+        self.view_mode = "overlap" if self.view_mode == "side" else "side"
+        self._arrange()
         self.viewer.layers.selection.active = self.gt_layer
         self.viewer.reset_view()
         self._refresh_panel()
@@ -336,9 +532,25 @@ class ReviewApp:
                         y1=float(vertices[:, 1].min()), y2=float(vertices[:, 1].max()),
                         x1=float(vertices[:, 2].min()), x2=float(vertices[:, 2].max()))
             cells.append(cell)
-        self.cells = cells
+        # a plain click in drawing mode leaves a tiny box: drop it, only drags add cells
+        clicked = [c for c in cells if c["cell_id"] not in old
+                   and min(c["x2"] - c["x1"], c["y2"] - c["y1"]) < MIN_SIDE]
+        self.cells = [c for c in cells if c not in clicked]
+        if clicked:
+            # the layer still holds it: take it off after napari has finished the drawing
+            # event (restyling now would give the layer one feature row too few)
+            if not self._redraw_pending:
+                self._redraw_pending = True
+                QTimer.singleShot(0, self._redraw)
+            self._save()
+            return
         self._restyle()
         self._save()
+
+    def _redraw(self):
+        self._redraw_pending = False
+        if self.gt_layer is not None:
+            self._restyle(rebuild=True)
 
     def _restyle(self, rebuild=False):
         layer = self.gt_layer
@@ -375,15 +587,59 @@ class ReviewApp:
     def _selected(self) -> list[int]:
         return sorted(i for i in self.gt_layer.selected_data if i < len(self.cells))
 
-    def set_class(self, name: str):
+    def toggle_adding(self, name: str):
+        """z / x: draw boxes of this class; the same key again stops (select mode)."""
+        if self.gt_layer is None:
+            return
+        self.adding = not (self.adding and self.default_class == name)
+        self.default_class = name
+        self.gt_layer.selected_data = set()
+        self.viewer.layers.selection.active = self.gt_layer
+        self.gt_layer.mode = "add_rectangle" if self.adding else "select"
+        self._refresh_panel()
+
+    def _on_mode(self, _event=None):
+        """Mode changed from napari's toolbar: keep the panel text honest."""
+        adding = str(self.gt_layer.mode) in ("add_rectangle", "Mode.ADD_RECTANGLE")
+        if adding != self.adding:
+            self.adding = adding
+            self._refresh_panel()
+
+    def _on_right_click(self, viewer, event):
+        """Right click (no drag) on a GT box of this layer: neuron <-> glia."""
+        if event.button != 2 or self.gt_layer is None:
+            return
+        yield
+        moved = False
+        while event.type == "mouse_move":
+            moved = True
+            yield
+        if moved:
+            return
         self.sync_from_layer()
-        rows = self._selected()
-        if not rows:
-            self.default_class = name
-        for i in rows:
-            self.cells[i]["class"] = name
-        self._restyle()
+        z = int(self.viewer.dims.current_step[0])
+        y, x = (float(v) for v in self.gt_layer.world_to_data(event.position)[-2:])
+        hits = [i for i, c in enumerate(self.cells)
+                if c["z"] == z and c["x1"] <= x <= c["x2"] and c["y1"] <= y <= c["y2"]]
+        if not hits:
+            return
+        i = min(hits, key=lambda k: (self.cells[k]["x2"] - self.cells[k]["x1"])
+                * (self.cells[k]["y2"] - self.cells[k]["y1"]))   # the smallest = innermost
+        cell = self.cells[i]
+        cell["class"] = "glia" if cell["class"] == "neuron" else "neuron"
+        self.viewer.status = f"box {cell['cell_id']} -> {cell['class']}"
+        if not self._redraw_pending:   # else the pending redraw shows the new colour
+            self._restyle()
         self._save()
+
+    def reviewed_next(self):
+        """Return: mark this block reviewed (unless it was skipped) and go to the next one."""
+        self.sync_from_layer()
+        if self.review.get("status") not in FINISHED:
+            self.review["status"] = "reviewed"
+            self.review["reviewed"] = now_iso()
+            self._save()
+        self.step(1)
 
     def toggle_uncertain(self):
         self.sync_from_layer()
@@ -425,8 +681,8 @@ class ReviewApp:
             return
         if self.pred_layer is not None:
             self.pred_layer.visible = not self.pred_layer.visible
-            if self.reference_layers:
-                self.reference_layers[2].visible = self.pred_layer.visible and self.side_by_side
+            if self.side_layers:
+                self.side_layers[1].visible = self.pred_layer.visible
 
     def step(self, delta: int):
         index = self.index + delta
@@ -478,9 +734,12 @@ class ReviewApp:
         self._save()
 
     def _bind_keys(self, target):
-        bindings = {"n": lambda: self.set_class("neuron"), "g": lambda: self.set_class("glia"),
+        bindings = {"z": lambda: self.toggle_adding("neuron"), "x": lambda: self.toggle_adding("glia"),
+                    "Enter": self.reviewed_next,
                     "u": self.toggle_uncertain, "c": self.copy_prediction, "v": self.toggle_predictions,
                     "e": self.toggle_side_by_side,
+                    "[": lambda: self.contrast.brighten(1 / 1.25),
+                    "]": lambda: self.contrast.brighten(1.25),
                     ",": lambda: self.step(-1), ".": lambda: self.step(1)}
         for key, action in bindings.items():
             target.bind_key(key, lambda _target, action=action: action(), overwrite=True)

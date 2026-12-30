@@ -3515,3 +3515,35 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
   每个 epoch 的验证保留，但不加边（`rect=False`），`train_yolo.py` 训完的打分也一样。数据、划分、epoch 数、其他设置同作业 3202215。
 - 测试：`test_full_frame.py` 3 个（没有空白、框跟着细胞、关掉 mosaic 后仍有效、另一半仍旋转）和 `test_split_samples.py` 2 个通过；3-epoch 试跑 3220249 正常，GPU 平均 74% / 83%。
 - **判断标准**（137 张验证图，不加边，mAP50）：旧 VER4 neuron 0.548 / glia 0.346，train6 0.622 / 0.352；看新模型能否达到旧模型加边时的水平（neuron 约 0.68，glia 约 0.45，Ultralytics 打分）。
+
+**重训结果（作业 3220367，55 分钟，GPU 平均 92% / 95%）**：提前停止，VER4 最好第 66 epoch，VER5 第 76。结果在 `MADM_training/runs/20261230_3220367`。
+- 137 张验证图，不加边，mAP50（neuron / glia，Ultralytics 打分）：VER4 0.686 / 0.471，VER5 0.700 / 0.474；旧 VER4 0.548 / 0.346，train6 0.622 / 0.352。达到了旧模型加边时的水平。
+  现在加不加边差别很小（VER5 neuron 0.69 / 0.70，自己的打分）→ pipeline 不需要加边；支持"空白导致不加边时漏检"的推测。
+- 漏检 / 多检，单一阈值（IoU 0.5）：train6 @0.15 neuron 444 / 255、glia 212 / 206；VER5 @0.25 337 / 240、189 / 111；VER4 @0.25 375 / 227、180 / 120。
+  多检数同 train6 时，neuron 漏 444 / 354（VER4）/ 329（VER5），glia 漏 212 / 148 / 153。
+- neuron 的 mAP50-95 略低于 train6（VER5 0.369，VER4 0.384，train6 0.398），即框的位置没有更准。
+- 限制：best.pt 和阈值都用这 137 张图选的，分数偏乐观；每版只训一次，VER4 和 VER5 的差别不能当真。最终看 3D blind GT。pipeline 的权重和 `conf_thresh` 没改。
+
+### 2026-12-30 3D GT 标注界面（`review_app.py`）：图层、16-bit 对比度、不用科学计数法、z / x 画框
+
+下面是当天改完后的状态（中间试过 `1` / `2` 画框、单击出默认大小框和 glia 贴合，用户不要，已去掉）。
+
+- **多余的 scoring box 层**：以前双曝光块一直带着右边 GFP2 的计分框、pipeline、GT 副本 3 个图层（重叠模式下只是隐藏），图层列表里有两个 scoring box。
+  现在这 3 个副本只在并排模式（`e`）才建，名字为 `... (copy on GFP2)`，切回重叠就删掉。计分只看左边 GFP 的 GT（以前也是）。
+- **对比度面板**（dock "Contrast (display only)"，`ContrastControl`，照 `label_app`）：黑 / 白电平滑块带数字（可直接输入），单位是原始 16-bit 值，显示该块最小 / 最大值；
+  gamma 0.2–2；按钮 Darker / Brighter / Auto / Full range；GFP 和 GFP2 各一组（没有第二曝光时隐藏第二组）。"Auto contrast on every block" 默认开，关掉后换块保留电平。
+  在 napari 自带图层控件里改对比度，面板数字跟着变。`[` / `]` = 变暗 / 变亮。只影响显示。
+- **Auto**：去掉饱和像素（dtype 最大值）后取整块 1 / 99.7 百分位，不用组织门槛。原来照 `label_app` 用"> 99 百分位 × 5% 才算组织"：FF6 有 7 个 GFP 块有饱和像素
+  （GFP_06 占 61%），门槛到约 3300，黑电平高过中位数（GFP_09 黑 2909、中位数 2232 → 现在 380–62796；GFP_02 的 GFP2 2378 / 1546 → 468–58854）。没饱和的块不变。
+- **不用科学计数法**（用户要求：任何数字都不要）：napari 状态栏 / 对比度提示用 `.3g`（1123.9 → `1.12e+03`），superqt 滑块标签放不下数字时自己换成 `7e+04`。
+  `no_scientific_notation()` 启动时替换 `napari.utils.status_messages.format_float`、`napari.layers.intensity_mixin.format_float` 和 superqt `SliderLabel._format_value`
+  （`plain_float`：≥ 1 至多 2 位小数，< 1 三位有效数字）。napari 自带滑块也一起改了；标签宽度按格式化后的数字算，65535 完整显示（真实窗口截图确认）。
+- **画框和快捷键**（用户定）：
+  - `z` / `x` = 画 neuron / glia 框，只能拖动；单击不生成框（napari 留下的 < 6 px 框直接删掉）。再按同一个键取消画框，回到选择模式（可移动 / 改大小）。画框模式换块后保留。
+  - **右键单击**框 = neuron ↔ glia（当前层、鼠标下最小的框；拖动不算；画框模式下也能用）。去掉了 `n` / `g` 和 Esc 停止。
+  - **Return** = 标为 reviewed 并到下一块（已跳过的块不改状态；blind 块标 reviewed 后能看 pipeline 框）。
+  - napari 默认的 z（平移模式）被占用：按住空格平移，或 `6` / `s` 切平移 / 选择模式。面板显示是否在画、画哪一类；从 napari 工具栏切模式面板也跟着变。
+  - 修了单击丢框时 features 行数比图层少一行的问题（等 napari 画完再重建图层）。
+- 测试：`test_validation_gt3d` 17 个通过。在 FF6 两块（GFP 带 GFP2、RFP）的副本上测过：图层数（重叠 5、并排 8、切回 5）、电平 / gamma / 自动 / 全范围 / 变亮、napari 控件同步、
+  换块保留电平、GFP2 组在 RFP 块隐藏、GT 副本同步；用真实 Qt 鼠标 / 键盘事件测过 z 拖框、单击不加框、z 取消、右键改类别（含画框模式下）、x 画 glia、Return 标 reviewed 并换块、重载后框都在。
+  `review_app.py` 不在任何 hash 列表里。
