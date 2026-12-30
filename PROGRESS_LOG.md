@@ -3455,3 +3455,63 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
   在任一边画 / 点都写进左边的 GT（napari 按各自 viewbox 换算到同一坐标）。快捷键 `e` 切换并排 / 单图。RFP 块不变。
 - 测试：`test_validation_gt3d` 17 个通过（confusion CLI 加了 skipped 不计分的检查），`test_checkpoint_code_lists` 通过。
   用 FF6 试抽的两块副本实际开窗测过：加框、副本同步、改类别、`e` 切换、跳过、切块、计分。不在任何 hash 列表里。
+
+### 2026-12-29 VER4 / VER5 按样本重新划分，正式训练已提交（作业 3202215）
+
+- **划分（用户定：按样本，不丢图）**：验证 = FF11、TSC10、T4、T10 全部图（137 张，neuron 934、glia 342；用户标的 32 张 + 难例 105 张），其余 8 个样本和 P30 的 T / RG0 全部训练。
+  VER4 训练 1529 张（6912 / 3253），VER5 训练 1085 张（4437 / 2821），只差 444 张未审 RG0。旧验证集 10 个 tile 有 9 个也在训练里，不再使用。
+  写在两个版本各自的 `split.csv`（`src/training/split_samples.py`；图片和标注没动，`folder` 列是图片现在的位置）。README / data.yaml 没改。难例的样本来自 `label_sessions/hardmine1_items.csv`、`hardmine2_items.csv`。
+- **训练**：`src/training/train_yolo.py` + `scripts/train_yolo.slurm`（slurm 不进 git）。增强、优化器、batch 32、imgsz 512、seed 300 照 train6；从 `yolo26l.pt` 开始（`MADM_training/pretrained`）。
+  epoch 按总步数约 9600 换算：VER4 200（patience 50、close_mosaic 20、warmup 10），VER5 282（70 / 28 / 14）。ultralytics 8.4.90，比 train6 用的旧，不是逐位复现。
+- **GPU（BME L40S，用户要求使用率 > 30%）**：单独训一版只有约 30%，加 workers（8 → 16）和换节点本地盘都没用（CPU 只用约 1.5 核）；
+  两版在同一张卡上同时训，大部分时间 90% 以上，显存峰值 35.5 GB。试跑作业 3202118、3202161、3202189（`runs/*_test`）。
+- 训完自动用 137 张验证图给 best.pt 和 train6 打分（全部 / 用户标的 / 难例，`metrics.csv`）。train6 mAP50：全部 neuron 0.707、glia 0.399；用户标的 0.779 / 0.492；难例 0.697 / 0.392。
+  难例是从 train6 易错的细胞里挑的，跟 train6 比会偏向新模型；VER4 和 VER5 谁好最终看 3D blind GT。
+- 结果：`MADM_training/runs/20261229_3202215/ver4`、`ver5`（日期以作业开始日为准）。
+- 同日（用户要求）：双曝光块打开时改为**重叠显示**（GFP 绿、GFP2 品红、additive，两者都亮处为白），`e` 切换重叠 / 并排。
+  注：脚本里截图后立刻切块会让 vispy 崩溃（access violation，旧代码同样），正常操作不受影响。
+
+**训练结果（作业 3202215，1 小时 4 分，GPU 平均使用率 94–96%）**：两版都提前停止。VER4 146 epoch，最好第 96；VER5 188 epoch，最好第 118。
+
+| 137 张验证图 | neuron P / R / mAP50 / mAP50-95 | glia P / R / mAP50 / mAP50-95 |
+|---|---|---|
+| VER4 | 0.626 / 0.707 / 0.680 / 0.366 | 0.492 / 0.509 / 0.445 / 0.206 |
+| VER5 | 0.661 / 0.683 / 0.682 / 0.371 | 0.563 / 0.471 / 0.463 / 0.204 |
+| train6 | 0.591 / 0.835 / 0.707 / 0.294 | 0.484 / 0.370 / 0.399 / 0.179 |
+
+- VER4 和 VER5 基本持平（各只训一个 seed，差别在波动范围内），看不出未审 RG0 有帮助或有害。
+- 混淆矩阵（默认阈值，全部 137 张）漏掉的 neuron：train6 122、VER4 242、VER5 238；多检的 neuron：539、307、339；glia 找对：144、180、175。
+- train6 的比较两头都不公平：难例是从它易错的细胞里挑的（对它不利）；用户标的 32 张里 28 张是 T4 / T10，来自 VER3，它训练或选模型时用过（对它有利）。
+- 还不能替换 pipeline 里的 train6：先用 3D blind GT 比，重点看 neuron 漏检。
+
+### 2026-12-30 更正：12-29 的验证分数不代表 pipeline；VER4 / VER5 的 neuron 漏检比 train6 少
+
+- **原因**：Ultralytics `val`（`rect=True`）自动在 512 图四周各加 16 px 边（544 输入），pipeline（`worker.py`）直接送没有边的 512 patch。
+  train6 对此很敏感：137 张验证图、阈值 0.25，neuron 漏检有边 150、没边 626（FP 588 / 53）。灰边、黑边、16 / 64 px 结果相近；480 满幅裁图同样检出少。为什么敏感还没查清。
+- **按 pipeline 条件（没有边，阈值 0.15，IoU 0.5，同类匹配）**，漏检 / FP：neuron（934 个）train6 444 / 255，VER4 262 / 967，VER5 265 / 889；glia（342 个）212 / 206，144 / 405，154 / 306。
+  FP 同为 train6 的数量时，neuron 漏 444 / 473 / 414，glia 漏 212 / 189 / 172（阈值 VER4 0.29 / 0.23，VER5 0.33 / 0.20）。
+- train6 在 0.15 漏掉的难例 neuron：训练图 823 个，VER4 找回 648；验证图（没训练过的样本）333 个，VER4 找回 186、VER5 186。
+- 12-29 的"漏检多一倍"只在有边时成立。`train_yolo.py` 的 `score` 和训练中选 best.pt 都用有边的 val，还没改。
+- 加边对三个模型都有提高（neuron mAP50：train6 0.61 → 0.70，VER4 0.54 → 0.67，VER5 0.59 → 0.67），pipeline 没改。
+
+### 2026-12-30 待办：YOLO patch 重叠区的半截框去重（用户回头检查；现在先做训练）
+
+- **问题**：被 patch 边切断的细胞常只框出一半。tile 内去重（`stitchDetection`，worker.py）只看分数，IoU > 0.4 时分数高的半截框会压掉相邻 patch 的完整框。
+- **统计**（只读；FF6 每通道抽 6 个 tile 的 `1_2d_raw/*_candidates.csv`；"切断" = 框贴 patch 内边 ±2 px，"完整框" = 同层没被切断、不更小、盖住它 > 50%）：
+  保留框里被切断的 GFP 1471 / 13038（11.3%）、RFP 2719 / 23778（11.4%）。其中：
+  - 完整框也留下（一个细胞两个框）：GFP 12%、RFP 19%。`patch_fragment_iomin` 能处理，但 FF6 / FF8 / FF9 / FW2 / FW6 和 ET10 以外的 EGFR 没开；
+  - 完整框在去重时被压掉：GFP 30%、RFP 42%。`patch_fragment_iomin` 在去重之后才执行，救不回来；
+  - 候选框里没有完整框：GFP 59%、RFP 39%。改去重没用。
+- **建议（没做）**：在按分数去重之前，先删掉有完整框盖住的半截框（不管分数），再去重；找不到完整框的半截框保留。
+  候选框和 patch 位置都存着，不用重跑 YOLO；但过滤、对齐到共定位都要重跑，适合和换新模型一起做。
+  风险：紧挨着的两个细胞可能被误当成"半截 + 完整"（11-07 抽查时覆盖率 0.55–0.57 有个别例子），阈值要看图定。
+- 下一步：写独立测试，在 FF6 几个 tile 上比较新旧去重并出对比图，不动 pipeline。
+
+### 2026-12-30 VER4 / VER5 重训：一半训练图保持满幅，验证不加边（作业 3220367）
+
+- **原因**：pipeline 送的是四周没有空白的 512 patch，而 train6 的增强（`degrees` 180、`translate` 0.3）让大多数训练图带灰色空白：
+  抽 181 张统计，mosaic 0.5 时 72% 带空白，mosaic 关闭后（最后 20–28 epoch）99%。推测这是不加边时漏检多的原因，还没证实。
+- **修改**：新增 `src/training/full_frame.py`（自定义 trainer，不改 Ultralytics）：一半的图只做翻转 + 90° 旋转，另一半照旧；mosaic 0.5 不变。
+  每个 epoch 的验证保留，但不加边（`rect=False`），`train_yolo.py` 训完的打分也一样。数据、划分、epoch 数、其他设置同作业 3202215。
+- 测试：`test_full_frame.py` 3 个（没有空白、框跟着细胞、关掉 mosaic 后仍有效、另一半仍旋转）和 `test_split_samples.py` 2 个通过；3-epoch 试跑 3220249 正常，GPU 平均 74% / 83%。
+- **判断标准**（137 张验证图，不加边，mAP50）：旧 VER4 neuron 0.548 / glia 0.346，train6 0.622 / 0.352；看新模型能否达到旧模型加边时的水平（neuron 约 0.68，glia 约 0.45，Ultralytics 打分）。
