@@ -1,4 +1,5 @@
-"""Train the neuron / glia YOLO detector on one data version, with train6's settings.
+"""Train the neuron / glia YOLO detector on one data version, with train6's settings, except that half of the
+images keep a full frame and validation adds no border (src/training/full_frame.py).
 
 Reads <data>/split.csv (src/training/split_samples.py), copies the images to a local work folder, trains,
 then scores best.pt and any --compare weights on the val samples: all images, the user's own labels, and
@@ -77,7 +78,8 @@ def score(weights: str, yamls: dict[str, str], out: str, label: str) -> list[dic
     rows = []
     for subset, data in yamls.items():
         m = YOLO(weights).val(data=data, imgsz=TRAIN6["imgsz"], batch=TRAIN6["batch"], project=out,
-                              name=f"val_{label}_{subset}", plots=True, verbose=False)
+                              name=f"val_{label}_{subset}", plots=True, verbose=False,
+                              rect=False)    # rect=True would add a border the pipeline does not have
         for i, c in enumerate(m.box.ap_class_index):
             p, r, ap50, ap = m.box.class_result(i)
             rows.append(dict(model=label, val=subset, cls=NAMES[int(c)], precision=p, recall=r, mAP50=ap50,
@@ -104,6 +106,7 @@ def main() -> None:
     yamls = prepare(os.path.abspath(a.data), os.path.abspath(a.work))
 
     from ultralytics import YOLO
+    from src.training.full_frame import FullFrameTrainer
     model = YOLO(a.weights)
     usage = f"{out}/gpu_usage.csv"
     monitor = []
@@ -117,8 +120,9 @@ def main() -> None:
 
     model.add_callback("on_train_start", start)
     try:
-        model.train(data=yamls["all"], project=os.path.dirname(out), name=os.path.basename(out), device=0,
-                    epochs=a.epochs, patience=a.patience, close_mosaic=a.close_mosaic,
+        model.train(trainer=FullFrameTrainer, data=yamls["all"], project=os.path.dirname(out),
+                    name=os.path.basename(out), device=0, epochs=a.epochs,
+                    patience=a.patience, close_mosaic=a.close_mosaic,
                     warmup_epochs=a.warmup_epochs, workers=a.workers,
                     augmentations=train6_augmentations(), **TRAIN6)
     finally:
