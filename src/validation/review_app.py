@@ -1,6 +1,11 @@
 """Step 2 of the 3D ground-truth workflow: review one sample's blocks in napari.
 
     python -m src.validation.review_app <session folder> [--blind]
+    python -m src.validation.review_app <folder of sessions> [...]
+
+A folder of sessions (e.g. X:/Fengyi/TSC/validation/gt3d_eval, whose sessions.txt adds
+sessions kept elsewhere) first lists every sample with its blocks done / in progress /
+skipped / to do; pick one to review it, and closing the review window returns to the list.
 
 Each cell is one box on its middle layer. In the default "edit" mode the ground
 truth starts as the pipeline's Stage 3 tracks and you correct it; with --blind (the
@@ -54,9 +59,10 @@ from qtpy.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QInputDialog, QLa
                             QWidget)
 from superqt import QLabeledDoubleSlider, QLabeledRangeSlider
 
-from src.validation.common import (block_dir, gt_from_predictions, inside, load_block_meta,
-                                   load_gt, load_pred_tracks, load_review, load_session, now_iso,
-                                   save_gt, save_review, scored_track)
+from src.validation.common import (block_dir, find_sessions, gt_from_predictions, inside,
+                                   is_session, load_block_meta, load_gt, load_pred_tracks,
+                                   load_review, load_session, next_cell_number, now_iso, save_gt,
+                                   save_review, scored_track, session_progress, unique_cell_ids)
 
 MIN_SIDE = 6.0     # a drawn box smaller than this was a click: dropped
 BOX_INSIDE = dict(edge_color="#4dff4d", edge_width=1)   # scoring box, layer in depth
@@ -456,8 +462,11 @@ class ReviewApp:
             save_review(self.session_dir, block_id, self.review)
         elif self.blind and self.review.get("mode") != "blind":
             print(f"[review] {block_id} was started in {self.review.get('mode')} mode; keeping it")
+        if unique_cell_ids(cells):
+            print(f"[review] {block_id}: repeated cell ids renamed")
+            save_gt(self.session_dir, block_id, cells)
         self.cells = cells
-        self.next_id = len(cells) + 1
+        self.next_id = next_cell_number(cells)
         self._build_layers()
         self._refresh_panel()
 
@@ -868,15 +877,104 @@ class ReviewApp:
             self.sync_from_layer()
 
 
+LAUNCHER_COLUMNS = ["Sample", "Done", "In progress", "Skipped", "To do", "By channel (done / all)",
+                    "Boxes in done blocks", "Last edit"]
+
+
+def progress_row(progress: dict) -> list[str]:
+    """Launcher table cells for one session (see common.session_progress)."""
+    status = progress["status"]
+    by_channel = ", ".join(f"{ch} {s['reviewed']}/{sum(s.values())}"
+                           for ch, s in progress["channels"].items())
+    return [progress["sample"], f"{status['reviewed']} / {progress['n_blocks']}",
+            str(status["in_progress"]), str(status["skipped"]), str(status["todo"]), by_channel,
+            str(progress["n_cells_reviewed"]), progress["last_edit"].replace("T", " ")[:16]]
+
+
+def choose_session(sessions: list[str], last: str | None = None) -> str | None:
+    """Launcher: every sample with its review progress; returns the chosen session folder
+    (None when the window is closed)."""
+    from napari.qt import get_qapp
+    from qtpy.QtWidgets import QAbstractItemView, QDialog, QHeaderView, QTableWidget, QTableWidgetItem
+
+    get_qapp()
+    dialog = QDialog()
+    dialog.setWindowTitle("3D ground truth - samples")
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(QLabel("Double-click a sample (or select it and press Open). "
+                            "Closing the review window brings you back here."))
+    table = QTableWidget(len(sessions), len(LAUNCHER_COLUMNS))
+    table.setHorizontalHeaderLabels(LAUNCHER_COLUMNS)
+    table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    table.setSelectionBehavior(QAbstractItemView.SelectRows)
+    table.setSelectionMode(QAbstractItemView.SingleSelection)
+    table.verticalHeader().setVisible(False)
+    current = 0
+    for row, path in enumerate(sessions):
+        try:
+            cells = progress_row(session_progress(path))
+        except (OSError, ValueError, KeyError) as error:
+            cells = [os.path.basename(os.path.normpath(path)), f"cannot read: {error}"] + [""] * 6
+        for col, text in enumerate(cells):
+            item = QTableWidgetItem(text)
+            if col:
+                item.setTextAlignment(Qt.AlignCenter)
+            item.setToolTip(path)
+            table.setItem(row, col, item)
+        if last and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(last)):
+            current = row
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+    table.selectRow(current)
+    layout.addWidget(table)
+    buttons = QHBoxLayout()
+    open_button, close_button = QPushButton("Open"), QPushButton("Close")
+    open_button.setDefault(True)
+    buttons.addStretch(1)
+    buttons.addWidget(open_button)
+    buttons.addWidget(close_button)
+    layout.addLayout(buttons)
+    chosen = {}
+
+    def accept(*_):
+        rows = table.selectionModel().selectedRows()
+        if rows:
+            chosen["path"] = sessions[rows[0].row()]
+            dialog.accept()
+
+    table.cellDoubleClicked.connect(accept)
+    open_button.clicked.connect(accept)
+    close_button.clicked.connect(dialog.reject)
+    width = table.horizontalHeader().length() + 40
+    dialog.resize(min(max(720, width), 1400), min(140 + 32 * len(sessions), 700))
+    dialog.exec_()
+    return chosen.get("path")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("session", help="Session folder written by src.validation.sample_blocks")
+    parser.add_argument("sessions", nargs="+",
+                        help="A session folder written by src.validation.sample_blocks (opens it), "
+                             "or folders holding sessions (lists every sample first; see "
+                             "common.find_sessions for sessions.txt)")
     parser.add_argument("--blind", action="store_true",
                         help="Blocks not started yet begin empty (draw every cell yourself)")
     args = parser.parse_args(argv)
-    app = ReviewApp(args.session, args.blind)
-    napari.run()
-    app.close()
+    if len(args.sessions) == 1 and is_session(args.sessions[0]):
+        app = ReviewApp(args.sessions[0], args.blind)
+        napari.run()
+        app.close()
+        return
+    sessions = find_sessions(args.sessions)
+    if not sessions:
+        raise SystemExit(f"No session folders in {args.sessions}")
+    last = None
+    while True:
+        last = choose_session(sessions, last)
+        if last is None:
+            return
+        app = ReviewApp(last, args.blind)
+        napari.run()
+        app.close()
 
 
 if __name__ == "__main__":

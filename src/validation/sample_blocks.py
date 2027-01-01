@@ -170,6 +170,12 @@ def tile_tracks(result_dir: str, tile: str, ch: str, second_id: str | None,
     z = stacks.slice_index(tile, boxes["source_image"], boxes["raw_z"])
     rows = pd.DataFrame({"track_id": sub["track_id"].values, "z": z,
                          **{k: boxes[k].values.astype(float) for k in ("x1", "y1", "x2", "y2")}})
+    return summarize_tracks(rows, classes)
+
+
+def summarize_tracks(rows: pd.DataFrame, classes: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Member rows (track_id, z, x1, y1, x2, y2) -> (one row per track: its box on the
+    middle layer, z range, class base; the member rows)."""
     out = []
     for track_id, group in rows.groupby("track_id", sort=False):
         z_min, z_max = int(group["z"].min()), int(group["z"].max())
@@ -179,6 +185,29 @@ def tile_tracks(result_dir: str, tile: str, ch: str, second_id: str | None,
                         x1=best["x1"], y1=best["y1"], x2=best["x2"], y2=best["y2"],
                         z=int(best["z"]), z_min=z_min, z_max=z_max, n_members=len(group)))
     return pd.DataFrame(out, columns=TRACK_COLUMNS), rows[MEMBER_COLUMNS]
+
+
+def select_block_tracks(tracks: pd.DataFrame, members: pd.DataFrame, crop: dict):
+    """Tracks shown in a block crop (middle-layer box centre inside the crop in x, y and
+    middle layer inside it in z), moved to crop coordinates; and their members.
+    crop: x0 x1 y0 y1 z0 z1 (tile pixels / stack indices, half-open)."""
+    cx = (tracks["x1"] + tracks["x2"]) / 2
+    cy = (tracks["y1"] + tracks["y2"]) / 2
+    sel = tracks[(cx >= crop["x0"]) & (cx < crop["x1"]) & (cy >= crop["y0"]) & (cy < crop["y1"])
+                 & (tracks["z"] >= crop["z0"]) & (tracks["z"] < crop["z1"])].copy()
+    for key in ("x1", "x2"):
+        sel[key] -= crop["x0"]
+    for key in ("y1", "y2"):
+        sel[key] -= crop["y0"]
+    for key in ("z", "z_min", "z_max"):
+        sel[key] -= crop["z0"]
+    mem = members[members["track_id"].isin(set(sel["track_id"]))].copy()
+    for key in ("x1", "x2"):
+        mem[key] -= crop["x0"]
+    for key in ("y1", "y2"):
+        mem[key] -= crop["y0"]
+    mem["z"] -= crop["z0"]
+    return sel, mem
 
 
 class BlockPlacer:
@@ -504,25 +533,9 @@ def main(argv=None):
                 tifffile.imwrite(os.path.join(folder, "image2.tif"),
                                  crop_stack(files2, cz0, cz1, cy0, cy1, cx0, cx1, cache2))
 
-            tracks = tracks_by_tile[tile]
-            cx = (tracks["x1"] + tracks["x2"]) / 2
-            cy = (tracks["y1"] + tracks["y2"]) / 2
-            sel = tracks[(cx >= cx0) & (cx < cx1) & (cy >= cy0) & (cy < cy1)
-                         & (tracks["z"] >= cz0) & (tracks["z"] < cz1)].copy()
-            for key in ("x1", "x2"):
-                sel[key] -= cx0
-            for key in ("y1", "y2"):
-                sel[key] -= cy0
-            for key in ("z", "z_min", "z_max"):
-                sel[key] -= cz0
+            sel, mem = select_block_tracks(tracks_by_tile[tile], members_by_tile[tile],
+                                           dict(x0=cx0, x1=cx1, y0=cy0, y1=cy1, z0=cz0, z1=cz1))
             write_rows(os.path.join(folder, "pred_tracks.csv"), TRACK_COLUMNS, sel.to_dict("records"))
-            mem = members_by_tile[tile]
-            mem = mem[mem["track_id"].isin(set(sel["track_id"]))].copy()
-            for key in ("x1", "x2"):
-                mem[key] -= cx0
-            for key in ("y1", "y2"):
-                mem[key] -= cy0
-            mem["z"] -= cz0
             write_rows(os.path.join(folder, "pred_members.csv"), MEMBER_COLUMNS, mem.to_dict("records"))
 
             inner = dict(x0=block["x0"] - cx0, x1=block["x0"] + args.block_xy - cx0,

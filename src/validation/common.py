@@ -145,6 +145,28 @@ def load_gt(session_dir: str, block_id: str) -> list[dict] | None:
     return rows
 
 
+def next_cell_number(cells: list[dict]) -> int:
+    """Number for the next drawn cell's id 'a<n>': above every id in use (deleting boxes
+    leaves gaps, so the count of cells is not enough)."""
+    numbers = [int(str(c["cell_id"])[1:]) for c in cells
+               if str(c["cell_id"])[:1] == "a" and str(c["cell_id"])[1:].isdigit()]
+    return max([len(cells)] + numbers) + 1
+
+
+def unique_cell_ids(cells: list[dict]) -> bool:
+    """Give repeated cell ids (written by the review GUI before 2027-01-01) new ones, in
+    place; True if any changed."""
+    seen, changed = set(), False
+    number = next_cell_number(cells)
+    for cell in cells:
+        if cell["cell_id"] in seen:
+            cell["cell_id"] = f"a{number}"
+            number += 1
+            changed = True
+        seen.add(cell["cell_id"])
+    return changed
+
+
 def save_gt(session_dir: str, block_id: str, cells: list[dict]) -> None:
     write_rows(os.path.join(block_dir(session_dir, block_id), "gt_cells.csv"), GT_COLUMNS, cells)
 
@@ -159,6 +181,72 @@ def load_review(session_dir: str, block_id: str) -> dict:
 
 def save_review(session_dir: str, block_id: str, review: dict) -> None:
     write_json(os.path.join(block_dir(session_dir, block_id), "review.json"), review)
+
+
+SESSION_LIST = "sessions.txt"
+REVIEW_STATUSES = ("reviewed", "in_progress", "skipped", "todo")
+
+
+def is_session(path: str) -> bool:
+    return os.path.isfile(os.path.join(path, "session.json"))
+
+
+def find_sessions(paths: list[str]) -> list[str]:
+    """Session folders named by paths: a session folder itself, or a folder holding
+    sessions (its sub-folders with a session.json, plus the folders listed one per line
+    in its sessions.txt, relative paths from that folder, # comments). No duplicates."""
+    out, seen = [], set()
+
+    def add(path):
+        key = os.path.normcase(os.path.abspath(path))
+        if key not in seen:
+            seen.add(key)
+            out.append(path)
+
+    for path in paths:
+        if is_session(path):
+            add(path)
+            continue
+        if not os.path.isdir(path):
+            raise FileNotFoundError(f"{path}: no such folder")
+        for name in sorted(os.listdir(path)):
+            child = os.path.join(path, name)
+            if is_session(child):
+                add(child)
+        listing = os.path.join(path, SESSION_LIST)
+        if os.path.isfile(listing):
+            with open(listing, encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.split("#", 1)[0].strip()
+                    if not line:
+                        continue
+                    child = os.path.normpath(line if os.path.isabs(line) else os.path.join(path, line))
+                    if not is_session(child):
+                        raise FileNotFoundError(f"{listing}: {line} is not a session folder")
+                    add(child)
+    return out
+
+
+def session_progress(session_dir: str) -> dict:
+    """Review state of one session: block counts per status (all and per channel), boxes
+    drawn in reviewed blocks, and the last edit time."""
+    session = load_session(session_dir)
+    total = dict.fromkeys(REVIEW_STATUSES, 0)
+    channels, n_cells, last = {}, 0, ""
+    for entry in session["blocks"]:
+        review = load_review(session_dir, entry["block_id"])
+        status = review.get("status", "todo")
+        status = status if status in total else "todo"
+        total[status] += 1
+        by_ch = channels.setdefault(entry.get("channel", "?"), dict.fromkeys(REVIEW_STATUSES, 0))
+        by_ch[status] += 1
+        if status == "reviewed":
+            n_cells += len(read_rows(os.path.join(block_dir(session_dir, entry["block_id"]),
+                                                  "gt_cells.csv")))
+        last = max(last, review.get("updated") or review.get("reviewed") or "")
+    return dict(sample=session.get("sample") or os.path.basename(os.path.normpath(session_dir)),
+                session_dir=session_dir, n_blocks=len(session["blocks"]), status=total,
+                channels=channels, n_cells_reviewed=n_cells, last_edit=last)
 
 
 # ── Scoring ─────────────────────────────────────────────────────────────────

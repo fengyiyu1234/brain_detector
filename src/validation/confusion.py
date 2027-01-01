@@ -52,7 +52,11 @@ CI_KEYS = ["precision", "recall", "f1", "class_accuracy_matched", "neuron_precis
            "neuron_f1", "glia_precision", "glia_recall", "glia_f1"]
 
 
-def collect(sessions: list[str], include_unreviewed: bool, params: dict, z_rule: str = "exposed"):
+def collect(sessions: list[str], include_unreviewed: bool, params: dict, z_rule: str = "exposed",
+            pred_loader=None):
+    """Score every reviewed block. pred_loader(session_dir, block_id) -> tracks replaces
+    the session's own pred_tracks.csv (src.validation.model_eval scores other models)."""
+    pred_loader = pred_loader or load_pred_tracks
     blocks, outcomes, gt_rows, skipped = [], [], [], []
     for session_dir in sessions:
         session = load_session(session_dir)
@@ -68,19 +72,21 @@ def collect(sessions: list[str], include_unreviewed: bool, params: dict, z_rule:
                 skipped.append(f"{sample}/{block_id} ({status}{reason})")
                 continue
             meta = load_block_meta(session_dir, block_id)
-            tracks = load_pred_tracks(session_dir, block_id)
+            tracks = pred_loader(session_dir, block_id)
             mode = review.get("mode", "edit")
             rows = score_block(gt, tracks, meta["inner"], mode, params, z_rule)
             stratum = meta.get("stratum") or "all"
             strata = session.get("channels", {}).get(meta["channel"], {}).get("strata", {})
             key = (sample, meta["channel"], stratum)
-            info = dict(sample=sample, channel=meta["channel"], block_id=block_id, stratum=stratum,
+            info = dict(sample=sample, session_dir=session_dir, channel=meta["channel"],
+                        block_id=block_id, stratum=stratum,
                         mode=mode, n_candidates=strata.get(stratum, {}).get("n_candidates"), key=key,
                         n_sampled=strata.get(stratum, {}).get("n_sampled"),
                         inclusion_prob=meta.get("inclusion_prob"), matrix=confusion(rows))
             blocks.append(info)
             for row in rows:
-                outcomes.append(dict(sample=sample, channel=meta["channel"], block_id=block_id,
+                outcomes.append(dict(sample=sample, session_dir=session_dir, channel=meta["channel"],
+                                     block_id=block_id,
                                      stratum=stratum, mode=mode,
                                      outcome=("TP" if row["gt_class"] != "none" and row["pred_class"] != "none"
                                               else "FN" if row["pred_class"] == "none" else "FP"), **row))

@@ -11,8 +11,7 @@ from ultralytics import YOLO
 import logging
 from tqdm import tqdm
 from .stitcher import stitchDetection
-from .patch_grid import padded_size, patch_origins
-from src.utils.image import normalize_for_detection
+from .yolo_slice import yolo_settings, yolo_slice_candidates
 from src.core.provenance import stable_id, file_stamp, file_sha256, atomic_json
 from concurrent.futures import ThreadPoolExecutor
 import logging
@@ -365,59 +364,9 @@ def process_single_tile(i, pATHTEST, config):
 
                     # --------- YOLO 单通道滑动窗口检测 ---------
                     if ch_model == 'yolo':
-                        yolo_dp = dp.get('yolo', {})
-                        norm_low = yolo_dp.get('norm_low', dp.get('normalize_PERCENTILE_LOW', 0.1))
-                        norm_high = yolo_dp.get('norm_high', dp.get('normalize_PERCENTILE_HIGH', 99.9))
-                        norm_img = normalize_for_detection(img_raw, norm_low, norm_high)
-                        img_infer = cv2.cvtColor(norm_img, cv2.COLOR_GRAY2BGR)
-
-                        xsize, ysize, step_win = dp['xsize'], dp['ysize'], dp['step']
-                        H_pad = padded_size(H0, ysize, step_win)
-                        W_pad = padded_size(W0, xsize, step_win)
-
-                        fullimg_pad = np.zeros((H_pad, W_pad, 3), dtype=np.uint8)
-                        fullimg_pad[0:H0, 0:W0] = img_infer
-
-                        conf_thresh = yolo_dp.get('conf_thresh', dp.get('conf_thresh', dp.get('tHRESHOLD', 0.25)))
-                        nms_iou = yolo_dp.get('nms_iou', dp.get('nms_iou', dp.get('mINIOU', 0.45)))
-
-                        raw_det_chunks = []
-                        batch_patches = []
-                        batch_coords = []
-                        BATCH_SIZE = 4
-
-                        def _flush_yolo_batch(patches, coords):
-                            results = _global_models['yolo'].predict(patches, device=device, verbose=False, conf=conf_thresh, iou=nms_iou)
-                            for k, res in enumerate(results):
-                                if len(res.boxes) > 0:
-                                    bx, by = coords[k]
-                                    boxes = res.boxes.xyxy.cpu().numpy() + np.array([bx, by, bx, by])
-                                    scores = res.boxes.conf.cpu().numpy()
-                                    labels = res.boxes.cls.cpu().numpy()
-                                    patch_coords = np.tile(np.array([[bx, by]]), (len(boxes), 1))
-                                    raw_det_chunks.append(np.hstack((
-                                        boxes, scores[:, np.newaxis], labels[:, np.newaxis],
-                                        patch_coords)))
-
-                        # 只取完整 patch：多切的窄 patch 会在 tile 右/下边缘检出过多细胞（见 patch_grid）
-                        for x in patch_origins(W0, xsize, step_win):
-                            for y in patch_origins(H0, ysize, step_win):
-                                patch = fullimg_pad[y:y+ysize, x:x+xsize]
-                                if patch.max() < 10: continue
-
-                                batch_patches.append(patch)
-                                batch_coords.append((x, y))
-
-                                if len(batch_patches) == BATCH_SIZE:
-                                    _flush_yolo_batch(batch_patches, batch_coords)
-                                    batch_patches = []
-                                    batch_coords = []
-
-                        if batch_patches:
-                            _flush_yolo_batch(batch_patches, batch_coords)
-
-                        raw_detections = (np.concatenate(raw_det_chunks, axis=0)
-                                          if raw_det_chunks else np.empty((0, 8)))
+                        # sliding window, full patches only (src/core/yolo_slice.py)
+                        raw_detections = yolo_slice_candidates(
+                            _global_models['yolo'], img_raw, yolo_settings(dp), device)
                         unique_labels = np.unique(raw_detections[:, 5]) if raw_detections.size > 0 else []
                         for lbl in unique_labels:
                             label_positions = np.flatnonzero(raw_detections[:, 5] == lbl)

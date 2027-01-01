@@ -3584,3 +3584,30 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 - 同日：面板加按钮 "No tissue in box (reviewed, 0 cells)"（用户选的方案，没有做成 skip 理由）：计分框里没有组织（切片边缘、切片外）的块标为 reviewed、0 个细胞，`review.json` 记 `note: "no tissue"`，照常计分，pipeline 在这里的检出算 FP；再按一次撤销（回到 in_progress）。块里已有框时先确认再删。块列表和信息栏显示这个 note；Mark NOT reviewed / Skip / Reset 会清掉它。skip 对话框提示没有组织时用这个按钮。`confusion.py` 的 per_block.csv 加 `note` 列。副本上测过（拒绝、确认、撤销、再标；confusion 计分、note 列），`test_validation_gt3d` 18 个通过。
 - 同日：skip 理由加 "location: section edge / outside the tissue, left out of scoring"。现在三种情况：有组织、没细胞 → 不画框，直接 Mark reviewed（纯阴性，计分）；没组织但要保留 → No tissue 按钮（计分）；觉得没必要保留 → Skip 选 location（不计分，块里的 pipeline 检出也不算）。GFP_08/09/10 由用户在界面里自己改，不批量改文件。
 - 同日：按用户意见去掉 No tissue 按钮和 `note`（含 per_block.csv 的 note 列）。没组织但想保留的块，和有组织没细胞的一样，不画框直接 Mark reviewed（计分）；不想保留的用 Skip 选 location（不计分）。skip 对话框文字同步改了。`test_validation_gt3d` 18 个通过。
+
+### 2027-01-01 3D GT：另外 6 个样本抽块 + 样本列表界面；3 模型对比小 pipeline；patch 半截框规则
+
+- **抽块**（`sample_blocks.py` 未改抽法，seed 20270101，每样本每通道 10 块）：结果在 `X:/Fengyi/TSC/validation/gt3d_eval/<样本>`，日志在 `_logs/`。
+  TSC_FW2 / TSC_FW7 / TSC12q 用 `DeMBA_P5_narrow_patch_fix` 配准（CTXpl 去掉 507 / 151 / 1016，皮层 70%）；EGFR_DT47 / EGFR_FF_28T1 / EGFR_FW_66T4 没有配准，不分区。
+  `gt3d_eval/sessions.txt` 把留在原处的 `gt3d_pilot_FF6` 也列进来。
+- **样本列表**（`review_app.py`）：`python -m src.validation.review_app X:/Fengyi/TSC/validation/gt3d_eval` 先列出每个样本的块：完成 / 进行中 / 跳过 / 未开始、各通道完成数、已完成块的框数、最后修改时间；
+  双击进入，关掉标注窗口回到列表（数字刷新）。给单个 session 目录时照旧直接打开。`common.find_sessions`、`session_progress`。
+- **修 bug：GT 框重复 id**。重新打开块时下一个 id 取"框数 + 1"，删过框后会和已有 id 重复（FF6 GFP_02 有两个 `a77`，都是 neuron，类别没受影响；
+  再次保存时第二个会拿第一个的类别）。现在取已用最大编号 + 1，打开块时把已存的重复 id 改名（`next_cell_number`、`unique_cell_ids`）。评分按行，不受影响。
+- **3 模型对比小 pipeline**（`src/validation/model_eval.py`，用户定：不从全样本结果里取，单独跑）：只在 GT 块里做 2D 检测 → [半截框规则] → tile 内按类 NMS → 双曝光融合（channel 的 `fusion_iou_thresh`）→ Stage 3 z-linker（config 的 soma 设置）。
+  不做 2.25 / 2.75 过滤和拼接（块在 tile core 里）。track 的挑选和评分与 session 自带的 pipeline track 完全相同，存的 pipeline track 一起算作 `pipeline`。
+  - `detect`（GPU，`scripts/model_eval_detect.slurm`，不进 git）：整 tile 切片、只跑和块（+64 px）相交的 patch，块的层 ±7；低阈值 0.05 跑一次，存 NMS 前的全部框；阈值之后离线加（> t，和 ultralytics 一样；每 patch 300 框上限会检查）。
+  - `score`（CPU）：模型 × 半截框规则开/关 × 阈值；输出 metrics（bootstrap CI + 加权估计）、`paired_vs_reference.csv`（同一批重抽块的配对差值）、`patch_overlap.csv`（patch 重叠带内 / 外）、`cut_boxes.csv`、`outcomes.csv`、`pr_curves.png`。
+  - worker 的 YOLO 滑窗抽成 `src/core/yolo_slice.py`（worker 和小 pipeline 共用，输出不变）；`sample_blocks` 抽出 `summarize_tracks`、`select_block_tracks`；`confusion.collect` 加 `pred_loader`。
+- **半截框规则**（`src/core/patch_cut_nms.py`，还没接进 worker）：在 tile 内 NMS 之前，每层所有类别一起：框贴自己 patch 的内边（±2 px，tile 边不算）= 半截框。
+  另一个完整框同时满足：盖住半截框 > 70%；在每条被切的边上越过切线 ≥ 3 px；其余边对齐（误差 ≤ max(3 px, 完整框该方向尺寸 × 0.2)）→ 同一细胞，删半截框（不比分数）；
+  多个完整框取对齐误差最小的。类别可以不同，glia 优先（删掉 glia 半截框时完整框改 glia）。找不到完整框的半截框保留。不用 IoU（两框大小不同）。
+- **FF6 实测（不用 GPU）**：用 FF6 已存的 train6 候选框（`1_2d_raw/*_candidates.csv`，conf 0.15）当 detect 输出跑 score，20 块：
+  | | TP | FP | FN | P | R |
+  |---|---|---|---|---|---|
+  | 存的 pipeline track | 164 | 25 | 126 | 0.868 | 0.566 |
+  | 小 pipeline 0.15，规则关 | 181 | 60 | 109 | 0.751 | 0.624 |
+  | 小 pipeline 0.15，规则开 | 181 | 45 | 109 | 0.801 | 0.624 |
+  pipeline 的 164 个 TP 小 pipeline 全部也是 TP（多出的 TP / FP 来自没做的过滤）。规则删掉 GFP 691 / RFP 332 个框，少的 15 个 FP 全在 patch 重叠带里，TP 不变。
+- 测试：新增 `test_patch_cut_nms.py`（8）、`test_model_eval.py`（6：滑窗 patch / region、样本列表和进度、id、端到端 score）；`test_validation_gt3d`（18）、`test_checkpoint_code_lists`、`test_patch_fragments`、`test_narrow_patch_fix` 通过。
+- 下一步：HPC 提交 `model_eval_detect.slurm`（现在只有 FF6 的 20 块已审；其他样本标完后再提交一次，只补新块）；标其他样本；看 score 结果定模型和阈值；半截框规则接进 worker。
