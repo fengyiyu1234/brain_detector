@@ -28,7 +28,7 @@ reference: side by side, annotate on the left; the right panel shows display cop
 scoring box and boxes, which exist only in that view.
 
 Contrast panel (display only, image files never change): black / white level in the
-image's own 16-bit units and gamma, one set per exposure; auto, full range, darker /
+image's own 16-bit units and gamma, one set per exposure; [ / ] darker /
 brighter. "Auto contrast on every block" off keeps the levels when changing blocks.
 
 "Skip block": bad image, not scored. Few or no cells is not a reason to skip.
@@ -55,9 +55,11 @@ from superqt import QLabeledDoubleSlider, QLabeledRangeSlider
 
 from src.validation.common import (block_dir, gt_from_predictions, inside, load_block_meta,
                                    load_gt, load_pred_tracks, load_review, load_session, now_iso,
-                                   save_gt, save_review)
+                                   save_gt, save_review, scored_track)
 
 MIN_SIDE = 6.0     # a drawn box smaller than this was a click: dropped
+BOX_INSIDE = dict(edge_color="#4dff4d", edge_width=1)   # scoring box, layer in depth
+BOX_OUTSIDE = dict(edge_color="yellow", edge_width=4)  # layer outside the depth
 COLORS = {"neuron": (0.2, 0.8, 1.0, 1.0), "glia": (1.0, 0.6, 0.1, 1.0), "uncertain": (1.0, 0.2, 1.0, 1.0)}
 STATUS_MARK = {"reviewed": "[done]", "in_progress": "[....]", "todo": "[    ]", "skipped": "[skip]"}
 FINISHED = ("reviewed", "skipped")
@@ -65,21 +67,6 @@ SKIP_REASONS = ["poor image quality", "out of focus / blurred", "tissue damaged 
                 "artefact (bubble, debris, stitching)"]
 SKIP_PROMPT = ("Why can this block not be judged?\n"
                "(Few or no cells is NOT a reason: mark such a block reviewed.)")
-HELP = ("z / x : draw neuron / glia boxes (drag)\n"
-        "        same key again: stop (move/resize)\n"
-        "right click : box neuron <-> glia\n"
-        "Return : mark reviewed, next block\n"
-        "u : toggle uncertain (not scored)\n"
-        "c : copy pipeline box under mouse\n"
-        "v : show / hide pipeline boxes\n"
-        ", / . : previous / next block\n"
-        "e : 2 exposures overlap <-> side by side\n"
-        "[ / ] : darker / brighter\n"
-        "hold Space : pan;  s / 6 : select / pan mode\n"
-        "Delete : remove selected (false detection)\n"
-        "Move/resize boxes; do not delete and redraw.\n"
-        "Yellow square = scoring box: cells whose centre\n"
-        "is inside it (and inside its depth) are scored.")
 
 
 def rectangle(z, x1, y1, x2, y2) -> np.ndarray:
@@ -151,14 +138,6 @@ class ContrastControl:
         box.addWidget(self.span)
         box.addWidget(QLabel("gamma (lower = dim parts brighter)"))
         box.addWidget(self.gamma_slider)
-        row = QHBoxLayout()
-        for text, action in (("Darker", lambda: self.brighten(1 / 1.25)),
-                             ("Brighter", lambda: self.brighten(1.25)),
-                             ("Auto", self.auto), ("Full range", self.full)):
-            button = QPushButton(text)
-            button.clicked.connect(lambda _checked=False, action=action: action())
-            row.addWidget(button)
-        box.addLayout(row)
 
     def attach(self, layer, auto: bool):
         """Show a new block's image: auto levels, or the previous ones within its range."""
@@ -210,11 +189,6 @@ class ContrastControl:
         if self.layer is not None:
             self.set_levels(*auto_levels(self.layer.data))
 
-    def full(self):
-        if self.layer is not None:
-            self.gamma_slider.setValue(1.0)
-            self.set_levels(self.lo, self.hi)
-
     def brighten(self, factor):
         low, high = self.range_slider.value()
         self.set_levels(low, low + max((high - low) / factor, 2))
@@ -244,12 +218,23 @@ class ReviewApp:
         self._build_panel()
         self._build_contrast()
         self._bind_keys(self.viewer)
+        self._text_enter = False
+        self._keep_keys_on_canvas()
         self.viewer.mouse_drag_callbacks.append(self._on_right_click)
         self.viewer.dims.events.current_step.connect(lambda event: self._update_overlay())
-        start = next((i for i, b in enumerate(self.block_ids)
-                      if load_review(session_dir, b).get("status") not in FINISHED), 0)
         self.index = -1
-        self.load_block(start)
+        self.load_block(self._resume_index())
+
+    def _resume_index(self) -> int:
+        """Where to open: the unfinished block worked on last (its review.json "updated" is
+        written on every change, on leaving the block and on closing the window); with none
+        started, the first unfinished block; with all finished, the first block."""
+        reviews = [load_review(self.session_dir, b) for b in self.block_ids]
+        started = [(r.get("updated") or r.get("started") or "", i) for i, r in enumerate(reviews)
+                   if r.get("status") not in FINISHED and r.get("status") != "todo"]
+        if started:
+            return max(started)[1]
+        return next((i for i, r in enumerate(reviews) if r.get("status") not in FINISHED), 0)
 
     # ── Panel ───────────────────────────────────────────────────────────────
     def _build_panel(self):
@@ -261,13 +246,18 @@ class ReviewApp:
         self.block_list = QListWidget()
         self.block_list.currentRowChanged.connect(
             lambda row: self.load_block(row) if row >= 0 and row != self.index else None)
-        layout.addWidget(self.block_list)
+        layout.addWidget(self.block_list, stretch=1)   # takes the panel's spare height
         row = QHBoxLayout()
         for text, slot in (("< Prev", lambda: self.step(-1)), ("Next >", lambda: self.step(1))):
             button = QPushButton(text)
             button.clicked.connect(slot)
             row.addWidget(button)
         layout.addLayout(row)
+        save = QPushButton("Save now (block stays unfinished)")
+        save.clicked.connect(self.save_now)
+        layout.addWidget(save)
+        self.saved_label = QLabel()
+        layout.addWidget(self.saved_label)
         self.reviewed_button = QPushButton()
         self.reviewed_button.clicked.connect(self.toggle_reviewed)
         layout.addWidget(self.reviewed_button)
@@ -277,13 +267,77 @@ class ReviewApp:
         reset = QPushButton("Reset this block")
         reset.clicked.connect(self.reset_block)
         layout.addWidget(reset)
+        draw_row = QHBoxLayout()
+        self.draw_buttons = {}
+        for name, key in (("neuron", "z"), ("glia", "x")):
+            button = QPushButton(f"Draw {name} ({key})")
+            button.setCheckable(True)
+            button.clicked.connect(lambda _checked=False, name=name: self.toggle_adding(name))
+            draw_row.addWidget(button)
+            self.draw_buttons[name] = button
+        layout.addLayout(draw_row)
+        uncertain = QPushButton("Uncertain on selected boxes (u)")
+        uncertain.setToolTip("Selected boxes: uncertain (magenta, label ends in ?, not scored) "
+                             "<-> certain. Select with s, then click a box.")
+        uncertain.clicked.connect(self.toggle_uncertain)
+        layout.addWidget(uncertain)
         self.default_label = QLabel()
         layout.addWidget(self.default_label)
-        help_label = QLabel(HELP)
-        help_label.setStyleSheet("font-family: monospace;")
-        layout.addWidget(help_label)
-        layout.addStretch()
         self.viewer.window.add_dock_widget(panel, name="Ground truth", area="right")
+
+    # ── Keyboard focus ──────────────────────────────────────────────────────
+    def _canvas(self):
+        return self.viewer.window._qt_viewer.canvas.native
+
+    def _keep_keys_on_canvas(self):
+        """Shortcuts reach napari only while the canvas has focus. A number field of a slider
+        keeps it after a click (z / x were typed into it), and Return that ends typing in one
+        also ran "mark reviewed, next block". So: a press on the image refocuses the canvas,
+        focus that lands on a panel widget other than a text field goes back to the canvas,
+        and Return from a text field is not a shortcut."""
+        from qtpy.QtCore import QEvent, QObject
+        from qtpy.QtWidgets import QAbstractSpinBox, QApplication, QLineEdit
+
+        text_types = (QLineEdit, QAbstractSpinBox)
+        app = self
+
+        def focus_canvas(_viewer, _event):
+            app._canvas().setFocus()
+
+        self.viewer.mouse_drag_callbacks.insert(0, focus_canvas)
+        main = self.viewer.window._qt_window
+
+        def refocus_later():
+            QTimer.singleShot(0, lambda: main.isActiveWindow() and app._canvas().setFocus())
+
+        def wants_canvas(widget) -> bool:
+            return (not isinstance(widget, text_types)
+                    and (widget is None or (widget.window() is main and widget is not app._canvas())))
+
+        def on_focus(_old, new):
+            # A button that loses focus while pressed drops its click (Qt clears its "down"
+            # state), so during a press wait: the release below hands focus back.
+            if QApplication.mouseButtons() != Qt.NoButton:
+                return
+            if wants_canvas(new):
+                refocus_later()
+
+        QApplication.instance().focusChanged.connect(on_focus)
+
+        class EnterFilter(QObject):
+            def eventFilter(self, obj, event):
+                if (event.type() == QEvent.KeyPress and isinstance(obj, text_types)
+                        and event.key() in (Qt.Key_Return, Qt.Key_Enter)):
+                    app._text_enter = True
+                    QTimer.singleShot(0, lambda: setattr(app, "_text_enter", False))
+                elif (event.type() == QEvent.MouseButtonRelease
+                      and QApplication.focusWidget() is not None
+                      and wants_canvas(QApplication.focusWidget())):
+                    refocus_later()   # runs after the release reached the widget (click done)
+                return False
+
+        self._enter_filter = EnterFilter()
+        QApplication.instance().installEventFilter(self._enter_filter)
 
     def _build_contrast(self):
         """Display only: the block images on disk are never changed."""
@@ -307,10 +361,14 @@ class ReviewApp:
             self.block_list.addItem(f"{STATUS_MARK.get(status, status)} {block_id}")
         self.block_list.setCurrentRow(self.index)
         self.block_list.blockSignals(False)
+        # tall enough for every block (up to 20 rows) without scrolling; more room is spare space
+        rows = min(self.block_list.count(), 20)
+        row_h = self.block_list.sizeHintForRow(0) if self.block_list.count() else 0
+        self.block_list.setMinimumHeight(rows * row_h + 2 * self.block_list.frameWidth() + 4)
         meta, review = self.meta, self.review
         inner = meta["inner"]
         scored_gt = sum(1 for c in self.cells if inside(c, inner) and not c["uncertain"])
-        scored_pred = sum(1 for t in self.tracks if inside(t, inner))
+        scored_pred = sum(1 for t in self.tracks if scored_track(t, inner))
         self.info.setText(
             f"<b>{self.session.get('sample', '')}</b> - block {self.index + 1}/{len(self.block_ids)}<br>"
             f"{meta['block_id']}<br>channel {meta['channel']}, tile {meta['tile']}, "
@@ -330,13 +388,25 @@ class ReviewApp:
         self.default_label.setText(
             f"Drawing <b>{self.default_class}</b> boxes ({'z' if self.default_class == 'neuron' else 'x'}"
             " again to stop)" if self.adding else "Drawing off (z = neuron, x = glia)")
+        for name, button in self.draw_buttons.items():
+            button.setChecked(self.adding and self.default_class == name)
+        saved = str(review.get("updated") or review.get("started") or "")
+        self.saved_label.setText(
+            f"Saved {saved.replace('T', ' ')}, {len(self.cells)} boxes (saved after every change)"
+            if saved else "Not saved yet")
 
     def _update_overlay(self):
         if self.gt_layer is None:
             return
         z = int(self.viewer.dims.current_step[0])
         inner = self.meta["inner"]
-        where = "inside" if inner["z0"] <= z < inner["z1"] else "OUTSIDE"
+        in_depth = inner["z0"] <= z < inner["z1"]
+        where = "inside" if in_depth else "OUTSIDE"
+        style = BOX_INSIDE if in_depth else BOX_OUTSIDE
+        for layer in self.viewer.layers:
+            if layer.name.startswith("scoring box") and len(layer.data):
+                layer.edge_color = [style["edge_color"]]
+                layer.edge_width = [style["edge_width"]]
         try:
             self.viewer.text_overlay.visible = True
             self.viewer.text_overlay.text = (f"layer {z}: {where} scoring depth "
@@ -376,8 +446,8 @@ class ReviewApp:
     def _add_scoring_box(self, name: str, visible: bool = True):
         inner = self.meta["inner"]
         box = self.viewer.add_shapes([np.array([[inner["y0"], inner["x0"]], [inner["y1"], inner["x1"]]])],
-                                     shape_type="rectangle", edge_color="yellow", face_color="transparent",
-                                     edge_width=1, name=name, visible=visible)
+                                     shape_type="rectangle", face_color="transparent", name=name,
+                                     visible=visible, **BOX_INSIDE)
         box.editable = False
         return box
 
@@ -424,11 +494,12 @@ class ReviewApp:
 
         gt.events.data.connect(self._on_data)
         gt.events.mode.connect(self._on_mode)
-        self._bind_keys(gt)
+        for layer in self.viewer.layers:   # layer keys win over viewer keys: same keys everywhere
+            self._bind_keys(layer)
         self.viewer.layers.selection.active = gt
         if self.adding:
             gt.mode = "add_rectangle"
-        self.viewer.dims.set_current_step(0, (inner["z0"] + inner["z1"]) // 2)
+        self.viewer.dims.set_current_step(0, inner["z0"])   # first layer of the scoring depth
         self.viewer.reset_view()
         self._update_overlay()
 
@@ -458,7 +529,10 @@ class ReviewApp:
         self.side_layers = [self._add_scoring_box(f"scoring box (copy on {name})"),
                             self._add_pred(f"pipeline (copy on {name})", self.pred_layer.visible),
                             mirror]
+        for layer in self.side_layers:
+            self._bind_keys(layer)
         self._update_mirror()
+        self._update_overlay()   # the copied scoring box takes this layer's colour
 
     def _arrange(self):
         """Overlap: both images under the GT in one view, no copies. Side: grid, 4 layers per panel."""
@@ -632,8 +706,17 @@ class ReviewApp:
             self._restyle()
         self._save()
 
+    def save_now(self):
+        """Save this block as it is; its status does not change (in progress stays in
+        progress, and it is where the UI opens next time)."""
+        self.sync_from_layer()
+        self._save()
+        self.viewer.status = f"Saved {len(self.cells)} boxes; block not marked reviewed"
+
     def reviewed_next(self):
         """Return: mark this block reviewed (unless it was skipped) and go to the next one."""
+        if self._text_enter:   # Return that ended typing a number: not this shortcut
+            return
         self.sync_from_layer()
         if self.review.get("status") not in FINISHED:
             self.review["status"] = "reviewed"
@@ -642,11 +725,23 @@ class ReviewApp:
         self.step(1)
 
     def toggle_uncertain(self):
+        """u / panel button: selected boxes uncertain <-> certain (uncertain = not scored)."""
+        if self.gt_layer is None:
+            return
         self.sync_from_layer()
-        for i in self._selected():
+        selected = self._selected()
+        if not selected:
+            self.viewer.status = ("Uncertain: no box selected. Press s (select mode), click a box "
+                                  "(Shift+click for more), then u")
+            return
+        for i in selected:
             self.cells[i]["uncertain"] = not self.cells[i]["uncertain"]
         self._restyle()
         self._save()
+        states = sorted({"uncertain (not scored)" if self.cells[i]["uncertain"] else "certain"
+                         for i in selected})
+        ids = ", ".join(str(self.cells[i]["cell_id"]) for i in selected)
+        self.viewer.status = f"box {ids} -> {' / '.join(states)}"
 
     def _blind_lock(self) -> bool:
         """Blind blocks keep the pipeline hidden until they are marked reviewed."""
