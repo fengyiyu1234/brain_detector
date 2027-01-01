@@ -3547,3 +3547,40 @@ FF11 1→0、FF19 1→1、FF6 2→2、FF8 0→3、FF9 0→1、FW11 1→0、FW2 2
 - 测试：`test_validation_gt3d` 17 个通过。在 FF6 两块（GFP 带 GFP2、RFP）的副本上测过：图层数（重叠 5、并排 8、切回 5）、电平 / gamma / 自动 / 全范围 / 变亮、napari 控件同步、
   换块保留电平、GFP2 组在 RFP 块隐藏、GT 副本同步；用真实 Qt 鼠标 / 键盘事件测过 z 拖框、单击不加框、z 取消、右键改类别（含画框模式下）、x 画 glia、Return 标 reviewed 并换块、重载后框都在。
   `review_app.py` 不在任何 hash 列表里。
+- **快捷键失灵（用户：画了两个框、调了对比度后快捷键没反应）**：napari 的快捷键只有画布有键盘焦点时才生效。点到滑块上方 / 两端的数字（superqt 的数字输入框）后，焦点留在输入框，
+  `z` / `x` 被输进去；再点图像焦点也不回来。更糟的是：在数字框里输入后按 Return，这个 Return 还会传给 napari，触发"标为 reviewed 并到下一块"（在副本上复现：块被标 reviewed 并换块）。
+  用户的 FF6 session 没受影响（GFP_02 仍是 in_progress、5 个框）。修正（`_keep_keys_on_canvas`）：在图像上按鼠标就把焦点给画布；焦点落到面板里除输入框以外的控件（按钮、滑块、列表）时马上还给画布；
+  数字框里的 Return 不再触发 reviewed。快捷键也绑到每个图层上（以前只绑在 GT 层和 viewer，别的图层被选中时 napari 自带的 z / x 会优先）。
+- 面板加两个按钮 **Draw neuron (z)** / **Draw glia (x)**（可按下的开关，和快捷键同步，再点一次取消）。面板快捷键说明删掉 u / c / v / , . / e 几行（按键本身还在）。
+- 测试：在副本上用真实 Qt 事件测过：点滑块、输入数字 + Return（电平变了、块没被标 reviewed、没换块）、点数字后再点图像、点 Auto、选中其他 4 个图层时 z 都有效；两个按钮和快捷键同步；画布上 Return 正常换块。
+  `test_validation_gt3d` 17 个通过。
+- **未完成的块下次接着画**（用户要求）：本来每次修改、离开块、关窗口都会存 `gt_cells.csv` / `review.json`，块保持 in_progress，直到标 reviewed（Return 或按钮）。
+  但打开时是到列表里**第一个**没完成的块，不一定是上次在画的。现在 `_resume_index()` 打开 `review.json` 的 `updated` 最新的未完成块（没有则第一个未完成块，全完成则第一块）。
+  面板加按钮 **Save now (block stays unfinished)**（只保存、不改状态）和一行"Saved 时间, N boxes"。没绑 Ctrl+S（napari 自己用它开保存对话框）。
+  测试：副本上用真实事件：Return 完成第 1 块 → 第 2 块画 1 框 → Save now（仍 in_progress）→ 再画 1 框不点保存 → 关窗口；重开直接到第 2 块、2 个框都在；回到已完成的块再关，重开仍到未完成的块。
+- **面板按钮点了没反应（用户：标完一块点 "Mark reviewed and go to next" 没成功）**：上面的焦点修正在鼠标按下按钮时就把焦点还给画布；Qt 的按钮按下时失去焦点会取消这次点击
+  （`down` 被清掉，松开不发 `clicked`），所以面板里所有按钮（Mark reviewed / Save now / Skip / Reset / Draw / Auto 等）都点不动，Return 键正常。之前的测试按下和松开连着发，没暴露。
+  修正：鼠标按着时不抢焦点，松开后（点击已完成）再还给画布。测试：按下和松开之间隔 150 ms 的真实 Qt 事件：旧代码按钮 `down` 变 False、块仍 in_progress；新代码 Draw neuron 打开、
+  Mark reviewed 标好并换块，焦点回到画布。框每次修改都已存盘，没点成的块只是状态仍是 in_progress。`test_validation_gt3d` 17 个通过。
+
+### 2027-01-01 3D GT 标注界面：计分框按层变色
+- `review_app.py`：计分深度内的层，计分框为绿色细线；计分深度外（OUTSIDE，上下各 3 层）为黄色粗线（宽 4），并排模式的副本同步变色。图例文字同步更新，并写明"每个细胞标在它的中心层，哪怕那层在计分深度外"。
+- 评分规则不变（中心落在计分框内、且中心层在计分深度内才计分）。FF6 已标的 GFP_02 / GFP_03：66 / 28 个框里有 17 / 5 个在边界层 3 或 14，外面 3 层一个都没有（按均匀分布，GFP_02 应约 11 个），说明有些中心在计分深度外的细胞被标在了边界层，会被算进计分（pipeline 没检出就成了多出来的 FN）。xy 方向压线的框没问题：按框中心判定，画完整细胞即可。
+- 测试：`test_validation_gt3d` 17 个通过；在 GFP_02 副本上用隐藏窗口测过层 2 / 3 / 14 / 15 的颜色和线宽。
+- 同日：面板加按钮 "Uncertain on selected boxes (u)"；u / 按钮在没选中框时不再没反应，状态栏提示先按 s 再点框，切换后显示哪个框变成了什么。帮助文字加上 u。隐藏窗口测过（没选中、选中切换两次、存盘），`test_validation_gt3d` 17 个通过。
+
+### 2027-01-01 3D GT 评分：z 方向改为"按露出"（默认），保留"按中心"对照
+- 原因：用户把计分深度里露出的每个细胞都标在深度内的层上，包括中心在外面层、只在边界层露出边缘的细胞。按中心计分会把这些细胞算进 GT，pipeline 检不到就成了多出来的 FN。
+- `common.py`：`score_block(..., z_rule="exposed")`。xy 仍按框中心。exposed：GT 框所在层在深度内即计分；track 有任一层（有 `pred_members` 时逐层看，没有时看 z 范围）在深度内即计分；配对的两边有一边计分，这一对就计分；不再用 `at_z_edge` 例外。`z_rule="center"` 与旧规则完全相同。新函数 `inside_xy`、`track_exposed`、`scored_track`。
+- `confusion.py`：`--z-rule exposed|center`（默认 exposed），另一规则也算一遍，写 `z_rule_comparison.csv`（每个 scope 的 TP/FP/FN/P/R/F1），`summary.json` 记 `z_rule`。面板上"in scoring box … pipeline tracks"按 exposed 计数；图例改成"中心 (x, y) 在框内、且在深度任一层露出的细胞计分；画在绿色层"。`u` 只用于真正判断不了的细胞。
+- 测试：`test_validation_gt3d` 18 个通过（新增 `test_exposed_rule`，`at_z_edge` 测试改用 center，并检查 exposed 下三个都计分；CLI 检查对照表）。`test_checkpoint_code_lists` 通过（validation 不在 hash 列表里）。
+- FF6 已完成的 2 块（GFP_02、GFP_03）：exposed TP 45 / FP 3 / FN 54（P 0.94，R 0.45）；center TP 43 / FP 3 / FN 54。FN 几乎都在 GFP_02：GT 66、track 33、FN 53（neuron 48），其中 42 个 15 px 内没有任何 track，框多在 14–23 px，是 train6 真的漏检，不是规则或匹配的问题。GFP_03：GT 30、track 53、FN 1。
+
+### 2027-01-01 3D GT 标注界面：打开停在计分深度首层；删帮助文字和对比度按钮
+- 新块打开时停在计分深度的第一层（`inner.z0`，FF6 为层 3），不再停在中间层。
+- 删掉面板里的快捷键说明（`HELP`）和对比度面板的 Darker / Brighter / Auto / Full range 四个按钮（`[` / `]` 快捷键和"每块自动对比度"保留；删掉不再用的 `ContrastControl.full`）。块列表拿走面板剩下的高度，最小高度能放下全部块（最多 20 行，不用滚动）。快捷键说明仍在模块 docstring 里。
+- 测试：`test_validation_gt3d` 18 个通过；隐藏窗口在 FF6 副本和真实 session（存盘函数打桩，不写文件）上看过：起始层 3、四个按钮和帮助文字都没了、20 个块的列表高 366 px 全部显示。
+- 同日修正：用户反映 Skip block 按钮不见了。原因是块列表的最小高度（放下全部 20 行）加上面板其余部分，比右侧 dock 分到的高度还高，底部的按钮被截掉。改为：块列表最小 8 行，有多余高度时再拉长；Ground truth 面板放进滚动区，窗口矮时滚动而不截掉按钮；Contrast 面板高度限制在控件本身（`QSizePolicy.Maximum`），右侧多余的高度都给 Ground truth。隐藏窗口测过窗口高 700 / 900 / 1400 / 2000：Contrast 固定 406 px，Ground truth 240 / 440 / 600 / 1540 px，块列表 192 / 192 / 192 / 1125 px，矮时可滚动。
+- 同日：面板加按钮 "No tissue in box (reviewed, 0 cells)"（用户选的方案，没有做成 skip 理由）：计分框里没有组织（切片边缘、切片外）的块标为 reviewed、0 个细胞，`review.json` 记 `note: "no tissue"`，照常计分，pipeline 在这里的检出算 FP；再按一次撤销（回到 in_progress）。块里已有框时先确认再删。块列表和信息栏显示这个 note；Mark NOT reviewed / Skip / Reset 会清掉它。skip 对话框提示没有组织时用这个按钮。`confusion.py` 的 per_block.csv 加 `note` 列。副本上测过（拒绝、确认、撤销、再标；confusion 计分、note 列），`test_validation_gt3d` 18 个通过。
+- 同日：skip 理由加 "location: section edge / outside the tissue, left out of scoring"。现在三种情况：有组织、没细胞 → 不画框，直接 Mark reviewed（纯阴性，计分）；没组织但要保留 → No tissue 按钮（计分）；觉得没必要保留 → Skip 选 location（不计分，块里的 pipeline 检出也不算）。GFP_08/09/10 由用户在界面里自己改，不批量改文件。
+- 同日：按用户意见去掉 No tissue 按钮和 `note`（含 per_block.csv 的 note 列）。没组织但想保留的块，和有组织没细胞的一样，不画框直接 Mark reviewed（计分）；不想保留的用 Skip 选 location（不计分）。skip 对话框文字同步改了。`test_validation_gt3d` 18 个通过。

@@ -17,6 +17,11 @@ Per channel and for all channels together it writes:
   per_block.csv                  counts per block
   ground_truth_3d.csv            all ground-truth cells, in raw tile coordinates
   summary.json                   inputs and parameters
+  z_rule_comparison.csv          pooled counts and P/R/F1 per scope under both z rules
+
+Which cells are scored in z (--z-rule, see src/validation/common.py): "exposed" (default)
+scores every cell that shows on a layer of the scoring depth; "center" only cells whose
+centre layer is in it. The other rule is computed as well, for z_rule_comparison.csv.
 
 Edit-mode blocks are scored from the edits (kept box = TP, deleted = FP, drawn = FN);
 blind-mode blocks are matched by position (see src/validation/common.py; --z-tol, and
@@ -37,7 +42,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from src.validation.common import (GT_COLUMNS, LABELS, MATCH_DEFAULTS, confusion, load_block_meta,
-                                   load_gt, load_pred_tracks, load_review, load_session,
+                                   Z_RULES, load_gt, load_pred_tracks, load_review, load_session,
                                    metrics_from_confusion, now_iso, score_block, write_json,
                                    write_rows)
 
@@ -47,7 +52,7 @@ CI_KEYS = ["precision", "recall", "f1", "class_accuracy_matched", "neuron_precis
            "neuron_f1", "glia_precision", "glia_recall", "glia_f1"]
 
 
-def collect(sessions: list[str], include_unreviewed: bool, params: dict):
+def collect(sessions: list[str], include_unreviewed: bool, params: dict, z_rule: str = "exposed"):
     blocks, outcomes, gt_rows, skipped = [], [], [], []
     for session_dir in sessions:
         session = load_session(session_dir)
@@ -65,7 +70,7 @@ def collect(sessions: list[str], include_unreviewed: bool, params: dict):
             meta = load_block_meta(session_dir, block_id)
             tracks = load_pred_tracks(session_dir, block_id)
             mode = review.get("mode", "edit")
-            rows = score_block(gt, tracks, meta["inner"], mode, params)
+            rows = score_block(gt, tracks, meta["inner"], mode, params, z_rule)
             stratum = meta.get("stratum") or "all"
             strata = session.get("channels", {}).get(meta["channel"], {}).get("strata", {})
             key = (sample, meta["channel"], stratum)
@@ -178,6 +183,9 @@ def main(argv=None):
     parser.add_argument("--dist-frac", type=float, default=MATCH_DEFAULTS["dist_frac"],
                         help="Blind mode: max xy centre distance as a fraction of the GT box size")
     parser.add_argument("--min-radius-px", type=float, default=MATCH_DEFAULTS["min_radius_px"])
+    parser.add_argument("--z-rule", choices=Z_RULES, default="exposed",
+                        help="exposed: cells showing on any layer of the scoring depth (default); "
+                             "center: only cells whose centre layer is in it")
     parser.add_argument("--bootstrap", type=int, default=2000, help="Bootstrap replicates (0 = none)")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
@@ -185,7 +193,8 @@ def main(argv=None):
     out = args.out or os.path.join(args.sessions[0], "evaluation")
     os.makedirs(out, exist_ok=True)
 
-    blocks, outcomes, gt_rows, skipped = collect(args.sessions, args.include_unreviewed, params)
+    blocks, outcomes, gt_rows, skipped = collect(args.sessions, args.include_unreviewed, params,
+                                                 args.z_rule)
     if not blocks:
         raise SystemExit("No reviewed blocks to score")
     weights = stratum_weights(blocks)
@@ -216,6 +225,28 @@ def main(argv=None):
         print(f"[confusion] {scope}: TP {int(pooled['tp'])}, FP {int(pooled['fp'])}, FN {int(pooled['fn'])}, "
               f"precision {pooled['precision']}, recall {pooled['recall']}, F1 {pooled['f1']}")
 
+    compare_rows = []
+    for rule in Z_RULES:
+        rule_blocks = blocks if rule == args.z_rule else collect(
+            args.sessions, args.include_unreviewed, params, rule)[0]
+        rule_channels = sorted({b["channel"] for b in rule_blocks})
+        rule_scopes = [(ch, [b for b in rule_blocks if b["channel"] == ch]) for ch in rule_channels]
+        if len(rule_channels) > 1:
+            rule_scopes.append(("all", rule_blocks))
+        for scope, members in rule_scopes:
+            m = metrics_from_confusion(sum(b["matrix"] for b in members))
+            compare_rows.append(dict(z_rule=rule, used=rule == args.z_rule, scope=scope,
+                                     n_blocks=len(members), **{k: m[k] for k in (
+                                         "tp", "fp", "fn", "precision", "recall", "f1")}))
+    write_rows(os.path.join(out, "z_rule_comparison.csv"),
+               ["z_rule", "used", "scope", "n_blocks", "tp", "fp", "fn", "precision", "recall", "f1"],
+               compare_rows)
+    for row in compare_rows:
+        if not row["used"]:
+            print(f"[confusion] (comparison, z rule {row['z_rule']}) {row['scope']}: TP {int(row['tp'])}, "
+                  f"FP {int(row['fp'])}, FN {int(row['fn'])}, precision {row['precision']}, "
+                  f"recall {row['recall']}, F1 {row['f1']}")
+
     columns = list(dict.fromkeys(k for row in metric_rows for k in row))
     write_rows(os.path.join(out, "metrics.csv"), columns, metric_rows)
     write_rows(os.path.join(out, "outcomes.csv"),
@@ -232,6 +263,7 @@ def main(argv=None):
                ["tile_x1", "tile_y1", "tile_x2", "tile_y2", "tile_z", "slice_file"], gt_rows)
     write_json(os.path.join(out, "summary.json"), dict(
         created=now_iso(), sessions=[os.path.abspath(s) for s in args.sessions], match_params=params,
+        z_rule=args.z_rule,
         bootstrap=args.bootstrap, seed=args.seed, labels=list(LABELS), n_blocks_scored=len(blocks),
         modes=sorted({b["mode"] for b in blocks}), skipped_blocks=skipped))
     if skipped:

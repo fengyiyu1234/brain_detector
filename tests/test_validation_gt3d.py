@@ -87,12 +87,39 @@ class BlindModeTest(unittest.TestCase):
         self.assertEqual(outcome_counts(score_block(big, [t], INNER, "blind")), [("glia", "glia")])
 
     def test_unmatched_track_at_z_edge_not_counted(self):
+        """center rule only: edge tracks are not false detections."""
         edge = track("t1", "neuron", 50, 50, 2, 0, 4)        # runs out of the box below, middle on z0
         deep = track("t2", "neuron", 80, 80, 3, 0, 4)        # middle 1 layer in: z_tol 1 -> edge too
         inner = track("t3", "neuron", 30, 30, 2, 2, 3)       # starts at z0 but does not leave the box
-        rows = score_block([], [edge, deep, inner], INNER, "blind")
+        rows = score_block([], [edge, deep, inner], INNER, "blind", z_rule="center")
         self.assertEqual([r["track_id"] for r in rows], ["t3"])
-        self.assertEqual(len(score_block([], [edge, deep, inner], INNER, "edit")), 3)
+        self.assertEqual(len(score_block([], [edge, deep, inner], INNER, "edit", z_rule="center")), 3)
+        # exposed rule: every track with a layer in the depth counts
+        rows = score_block([], [edge, deep, inner], INNER, "blind")
+        self.assertEqual(sorted(r["track_id"] for r in rows), ["t1", "t2", "t3"])
+
+    def test_exposed_rule(self):
+        """A cell centred outside the depth but showing in it is scored under "exposed"."""
+        out_mid = track("t1", "neuron", 50, 50, 0, 0, 2)     # middle layer 0 (outside), reaches z0 = 2
+        out_all = track("t2", "neuron", 80, 80, 0, 0, 1)     # never in the depth
+        out_xy = track("t3", "neuron", 5, 50, 4, 3, 5)       # in depth, centre outside in x
+        gt = [cell("a1", "neuron", 50, 50, 2)]               # boxed on the boundary layer
+        rows = score_block(gt, [out_mid, out_all, out_xy], INNER, "blind")
+        self.assertEqual([(r["gt_id"], r["track_id"]) for r in rows], [("a1", "t1")])
+        # missed by the pipeline: a miss under both rules (the GT box is on a layer in the depth)
+        self.assertEqual(outcome_counts(score_block(gt, [], INNER, "blind")), [("neuron", "none")])
+        # an unmatched exposed track is a false detection under "exposed" only
+        self.assertEqual(outcome_counts(score_block([], [out_mid], INNER, "blind")), [("none", "neuron")])
+        self.assertEqual(score_block([], [out_mid], INNER, "blind", z_rule="center"), [])
+        # GT boxed on an outside layer, its track reaching into the depth: counted under "exposed"
+        gt_out = [cell("a2", "glia", 50, 50, 1)]
+        self.assertEqual(outcome_counts(score_block(gt_out, [out_mid], INNER, "blind")), [("glia", "neuron")])
+        self.assertEqual(score_block(gt_out, [out_mid], INNER, "blind", z_rule="center"), [])
+        # per-layer boxes decide when present: a gap over the depth is not "showing"
+        gap = dict(out_mid, members=[(0, 40, 40, 60, 60), (8, 40, 40, 60, 60)], z_max=8)
+        self.assertEqual(score_block([], [gap], INNER, "blind"), [])
+        with self.assertRaises(ValueError):
+            score_block([], [], INNER, "blind", z_rule="middle")
 
     def test_one_to_one(self):
         tracks = [track("t1", "neuron", 50, 50, 4), track("t2", "neuron", 54, 50, 4)]
@@ -216,6 +243,9 @@ class EndToEndTest(unittest.TestCase):
             with open(os.path.join(out, "summary.json")) as handle:
                 self.assertEqual(len(json.load(handle)["skipped_blocks"]), 1)
             self.assertTrue(os.path.isfile(os.path.join(out, "confusion_RFP.png")))
+            compare = pd.read_csv(os.path.join(out, "z_rule_comparison.csv"))
+            self.assertEqual(sorted(compare.z_rule), ["center", "exposed"])
+            self.assertEqual(compare.loc[compare.used, "z_rule"].item(), "exposed")
             # skipped: never scored
             common.save_review(session, "RFP_02", {"status": "skipped", "mode": "edit",
                                                    "skip_reason": "poor image quality"})

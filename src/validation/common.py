@@ -22,6 +22,15 @@ track are the same cell when the GT layer is within the track's z range +- z_tol
 the track's layer nearest the GT layer, the GT centre lies in the track's box or the
 track box's centre lies in the GT box (sessions without pred_members.csv fall back to
 the middle-layer box and a centre distance).
+
+Which cells are scored (z_rule; xy is always the box centre inside the scoring box):
+  "exposed" (default): a cell is scored when it shows on any layer of the scoring depth.
+      A GT box counts when its layer is in the depth (reviewers box every cell that shows
+      in the depth on a layer inside it, even one whose centre lies outside); a track counts
+      when any of its layers is in the depth. A matched pair counts when either side does.
+  "center": only cells whose centre layer is in the depth (GT layer, track middle layer);
+      an unmatched blind track at the z edge (see at_z_edge) is not a false detection.
+      Kept as a comparison.
 """
 from __future__ import annotations
 
@@ -39,6 +48,7 @@ GT_COLUMNS = ["cell_id", "class", "x1", "y1", "x2", "y2", "z", "origin", "source
               "uncertain"]
 TRACK_COLUMNS = ["track_id", "class", "x1", "y1", "x2", "y2", "z", "z_min", "z_max", "n_members"]
 MEMBER_COLUMNS = ["track_id", "z", "x1", "y1", "x2", "y2"]
+Z_RULES = ("exposed", "center")
 MATCH_DEFAULTS = {"z_tol": 1, "dist_frac": 0.5, "min_radius_px": 4.0}
 
 
@@ -164,6 +174,31 @@ def inside(cell: dict, inner: dict) -> bool:
             and inner["z0"] <= z < inner["z1"])
 
 
+def inside_xy(cell: dict, inner: dict) -> bool:
+    """Is the box centre inside the scoring box in x and y (half-open)?"""
+    x, y, _ = box_center(cell)
+    return inner["x0"] <= x < inner["x1"] and inner["y0"] <= y < inner["y1"]
+
+
+def track_exposed(track: dict, inner: dict) -> bool:
+    """Does the track have a layer inside the scoring depth (and its centre inside in xy)?
+    Uses the per-layer boxes when the session has them, else the z range."""
+    if not inside_xy(track, inner):
+        return False
+    if track.get("members"):
+        return any(inner["z0"] <= m[0] < inner["z1"] for m in track["members"])
+    return track["z_min"] < inner["z1"] and track["z_max"] >= inner["z0"]
+
+
+def scored_track(track: dict, inner: dict, z_rule: str = "exposed") -> bool:
+    """Is this track in the scored set (see the module docstring)?"""
+    if z_rule == "exposed":
+        return track_exposed(track, inner)
+    if z_rule == "center":
+        return inside(track, inner)
+    raise ValueError(f"Unknown z_rule {z_rule!r} (use one of {Z_RULES})")
+
+
 def _pair_cost(gt: dict, pred: dict, params: dict) -> float | None:
     """Normalised xy distance if a blind GT cell and a track can be the same cell."""
     if not pred["z_min"] - params["z_tol"] <= gt["z"] <= pred["z_max"] + params["z_tol"]:
@@ -232,15 +267,22 @@ def at_z_edge(track: dict, inner: dict, z_tol: int) -> bool:
 
 
 def score_block(gt: list[dict], pred: list[dict], inner: dict, mode: str,
-                params: dict | None = None) -> list[dict]:
-    """Outcome rows for one block: only cells whose centre is in the scoring box.
+                params: dict | None = None, z_rule: str = "exposed") -> list[dict]:
+    """Outcome rows for one block: only the cells the z_rule scores (module docstring).
 
-    gt_class / pred_class use 'none' for "no cell" / "not detected". A pair counts when
-    the GT centre is inside the scoring box. A GT cell marked uncertain is a don't-care:
-    its matched track is not counted and an unmatched uncertain cell is not a miss.
-    Blind mode: an unmatched track at the z edge of the box (see at_z_edge) is not
-    counted as a false detection, since only cells centred inside the box are drawn.
+    gt_class / pred_class use 'none' for "no cell" / "not detected". Matching uses every
+    cell of the crop; the rule only decides which outcomes count. A GT cell marked
+    uncertain is a don't-care: its matched track is not counted and an unmatched
+    uncertain cell is not a miss.
+    exposed: a pair counts when the GT box is inside the scoring box, or its centre is
+    inside in xy and the track has a layer in the depth; an unmatched track counts when
+    it has a layer in the depth.
+    center: a pair counts when the GT centre is inside the scoring box. Blind mode: an
+    unmatched track at the z edge of the box (see at_z_edge) is not counted as a false
+    detection, since only cells centred inside the box were drawn under that rule.
     """
+    if z_rule not in Z_RULES:
+        raise ValueError(f"Unknown z_rule {z_rule!r} (use one of {Z_RULES})")
     z_tol = {**MATCH_DEFAULTS, **(params or {})}["z_tol"]
     pairs = match_cells(gt, pred, mode, params)
     out = []
@@ -248,15 +290,17 @@ def score_block(gt: list[dict], pred: list[dict], inner: dict, mode: str,
     matched_pred = {j for _, j in pairs}
     for i, j in pairs:
         g, p = gt[i], pred[j]
-        if not g["uncertain"] and inside(g, inner):
+        counts = inside(g, inner) or (z_rule == "exposed" and inside_xy(g, inner)
+                                      and track_exposed(p, inner))
+        if not g["uncertain"] and counts:
             out.append(dict(gt_class=g["class"], pred_class=p["class"], gt_id=g["cell_id"],
                             track_id=p["track_id"]))
     for i, g in enumerate(gt):
         if i not in matched_gt and not g["uncertain"] and inside(g, inner):
             out.append(dict(gt_class=g["class"], pred_class="none", gt_id=g["cell_id"], track_id=""))
     for j, p in enumerate(pred):
-        if j not in matched_pred and inside(p, inner):
-            if mode == "blind" and at_z_edge(p, inner, z_tol):
+        if j not in matched_pred and scored_track(p, inner, z_rule):
+            if z_rule == "center" and mode == "blind" and at_z_edge(p, inner, z_tol):
                 continue
             out.append(dict(gt_class="none", pred_class=p["class"], gt_id="", track_id=p["track_id"]))
     return out
