@@ -50,7 +50,8 @@ if ROOT not in sys.path:
 import napari
 from qtpy.QtCore import Qt, QTimer
 from qtpy.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QListWidget,
-                            QMessageBox, QPushButton, QVBoxLayout, QWidget)
+                            QMessageBox, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
+                            QWidget)
 from superqt import QLabeledDoubleSlider, QLabeledRangeSlider
 
 from src.validation.common import (block_dir, gt_from_predictions, inside, load_block_meta,
@@ -64,9 +65,12 @@ COLORS = {"neuron": (0.2, 0.8, 1.0, 1.0), "glia": (1.0, 0.6, 0.1, 1.0), "uncerta
 STATUS_MARK = {"reviewed": "[done]", "in_progress": "[....]", "todo": "[    ]", "skipped": "[skip]"}
 FINISHED = ("reviewed", "skipped")
 SKIP_REASONS = ["poor image quality", "out of focus / blurred", "tissue damaged or folded",
-                "artefact (bubble, debris, stitching)"]
+                "artefact (bubble, debris, stitching)",
+                "location: section edge / outside the tissue, left out of scoring"]
 SKIP_PROMPT = ("Why can this block not be judged?\n"
-               "(Few or no cells is NOT a reason: mark such a block reviewed.)")
+               "(Few or no cells, or no tissue kept as a negative, is NOT a reason:\n"
+               "draw nothing and mark the block reviewed. Choose 'location' only to\n"
+               "leave a section-edge / no-tissue block out of scoring.)")
 
 
 def rectangle(z, x1, y1, x2, y2) -> np.ndarray:
@@ -224,6 +228,16 @@ class ReviewApp:
         self.viewer.dims.events.current_step.connect(lambda event: self._update_overlay())
         self.index = -1
         self.load_block(self._resume_index())
+        QTimer.singleShot(0, self._size_docks)
+
+    def _size_docks(self):
+        """Contrast dock: just its controls; the Ground truth panel gets the rest of the height."""
+        try:
+            window = self.viewer.window._qt_window
+            window.resizeDocks([self.contrast_dock, self.panel_dock],
+                               [self.contrast_dock.widget().sizeHint().height(), 100000], Qt.Vertical)
+        except (AttributeError, RuntimeError):
+            pass
 
     def _resume_index(self) -> int:
         """Where to open: the unfinished block worked on last (its review.json "updated" is
@@ -283,7 +297,16 @@ class ReviewApp:
         layout.addWidget(uncertain)
         self.default_label = QLabel()
         layout.addWidget(self.default_label)
-        self.viewer.window.add_dock_widget(panel, name="Ground truth", area="right")
+        # a short window scrolls the panel instead of cutting off the buttons at its bottom
+        class PanelScroll(QScrollArea):
+            def sizeHint(self):   # ask for the panel's full height, so the dock is not squeezed
+                return self.widget().sizeHint() if self.widget() is not None else super().sizeHint()
+
+        scroll = PanelScroll()
+        scroll.setWidgetResizable(True)   # taller window: the block list takes the spare height
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setWidget(panel)
+        self.panel_dock = self.viewer.window.add_dock_widget(scroll, name="Ground truth", area="right")
 
     # ── Keyboard focus ──────────────────────────────────────────────────────
     def _canvas(self):
@@ -350,8 +373,9 @@ class ReviewApp:
         layout.addWidget(self.contrast.group)
         layout.addWidget(self.contrast2.group)
         layout.addWidget(self.auto_check)
-        layout.addStretch()
-        self.viewer.window.add_dock_widget(panel, name="Contrast (display only)", area="right")
+        panel.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)   # no taller than its controls
+        self.contrast_dock = self.viewer.window.add_dock_widget(panel, name="Contrast (display only)",
+                                                                area="right")
 
     def _refresh_panel(self):
         self.block_list.blockSignals(True)
@@ -361,8 +385,8 @@ class ReviewApp:
             self.block_list.addItem(f"{STATUS_MARK.get(status, status)} {block_id}")
         self.block_list.setCurrentRow(self.index)
         self.block_list.blockSignals(False)
-        # tall enough for every block (up to 20 rows) without scrolling; more room is spare space
-        rows = min(self.block_list.count(), 20)
+        # at least 8 rows (fewer if fewer blocks); spare panel height makes it longer
+        rows = min(self.block_list.count(), 8)
         row_h = self.block_list.sizeHintForRow(0) if self.block_list.count() else 0
         self.block_list.setMinimumHeight(rows * row_h + 2 * self.block_list.frameWidth() + 4)
         meta, review = self.meta, self.review
